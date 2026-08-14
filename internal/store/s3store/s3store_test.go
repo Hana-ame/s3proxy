@@ -269,3 +269,41 @@ func TestS3NotFoundMaps(t *testing.T) {
 }
 
 var _ = time.Now
+
+// TestReviewZeroByteObjectGet — a full read of a 0-byte object must not
+// send any Range header, so the backend answers 200 with an empty body.
+//
+// Discovery background: 2026-08 review — Get() translated a full-object
+// read into "bytes=0-"; real S3 (and AWS/MinIO/R2 alike) rejects a range
+// whose start is past EOF: 416 RequestedRangeNotSatisfiable. Every 0-byte
+// object became unreadable (missing after GET, missing during sweep
+// comparisons). Fix: only set Range when Start > 0 or End >= 0, i.e. the
+// caller actually narrowed the span.
+func TestReviewZeroByteObjectGet(t *testing.T) {
+	st, _, _ := newTestStore(t, Config{Region: "us-east-1", Bucket: "archive"})
+	ctx := context.Background()
+	if err := st.EnsureBucket(ctx, "mybkt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Put(ctx, "mybkt/empty", strings.NewReader(""), 0, "text/plain", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.Get(ctx, "mybkt/empty", store.Range{Start: 0, End: -1})
+	if err != nil {
+		t.Fatalf("read of 0-byte object: %v", err)
+	}
+	defer got.Body.Close()
+	body, _ := io.ReadAll(got.Body)
+	if len(body) != 0 {
+		t.Fatalf("expected empty body, got %q", body)
+	}
+
+	head, err := st.Head(ctx, "mybkt/empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head.Size != 0 {
+		t.Fatalf("head size %d", head.Size)
+	}
+}

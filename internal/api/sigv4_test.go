@@ -110,6 +110,50 @@ func TestVerifyPresignedSig(t *testing.T) {
 	}
 }
 
+// TestReviewPresignExpiryCapped — verifyQuerySig must reject presigned URLs
+// whose X-Amz-Expires exceeds the AWS cap (7 days), and sub-second/zero
+// expiries — even when the signature itself is genuine.
+//
+// Discovery background: 2026-08 review — verifyQuerySig took any expiry
+// value, so a hand-crafted URL with expires=<huge> stayed valid for
+// decades (signature only covers X-Amz-Date, not the window) and
+// expires=0 parsed as an already-valid URL. The low-level SDK signer does
+// not enforce the cap, so the URL here is signed genuinely.
+func TestReviewPresignExpiryCapped(t *testing.T) {
+	presign := func(expires time.Duration) string {
+		t.Helper()
+		req := newTestRequest("GET", "http://s3.example.com/bucket/key.txt", "")
+		q := req.URL.Query()
+		q.Set("X-Amz-Expires", fmt.Sprint(int64(expires/time.Second)))
+		req.URL.RawQuery = q.Encode()
+		ps, _, err := v4.NewSigner().PresignHTTP(context.Background(), aws.Credentials{AccessKeyID: testAK, SecretAccessKey: testSK}, req, unsignedPayload, "s3", "us-east-1", time.Now())
+		if err != nil {
+			t.Fatalf("presign: %v", err)
+		}
+		return ps
+	}
+	verify := func(raw string) bool {
+		t.Helper()
+		req, err := http.NewRequest("GET", raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = "s3.example.com"
+		_, ok := verifySigV4(req, testCreds(), time.Now())
+		return ok
+	}
+
+	if !verify(presign(6 * 24 * time.Hour)) {
+		t.Fatal("6-day presigned URL (under the 7-day cap) rejected")
+	}
+	if verify(presign(8 * 24 * time.Hour)) {
+		t.Fatal("8-day presigned URL accepted despite the 7-day AWS cap")
+	}
+	if verify(presign(0)) {
+		t.Fatal("zero-expiry presigned URL accepted")
+	}
+}
+
 func TestVerifyPayloadHash(t *testing.T) {
 	body := "hello world"
 	hash := sha256.Sum256([]byte(body))

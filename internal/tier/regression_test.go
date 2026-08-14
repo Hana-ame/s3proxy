@@ -976,3 +976,346 @@ func TestReviewPromoteSingleflight(t *testing.T) {
 		t.Fatalf("object not promoted back to hot: pool=%q err=%v", e.Pool, err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 2026-08 review, second pass: corrupt-DB recovery, rebuild vs missing pool
+// buckets, missing-pool reads healing, control-read fail-safe, transfer
+// re-check branches.
+// ---------------------------------------------------------------------------
+
+// TestReviewCorruptDBRecoveryRepreparesStatements — the corrupt-index
+// recovery path reopens the database and must REBUILD its statement handles;
+// the first batch is bound to the closed connection, so leaving them dead
+// makes every subsequent write fail with "database is closed" — the proxy
+// turns silently read-only until restart.
+//
+// Discovery background: 2026-08 review — the reopen branch in New() never
+// re-prepared; a recovered proxy 500ed on all mutations (PUT/COPY/DELETE).
+// This seam version drives the same sequence by hand: close the DB behind
+// the store's back, reopen, confirm the stale statements are dead, re-prepare
+// and confirm every write path (put, copy, delete) works again.
+func TestReviewCorruptDBRecoveryRepreparesStatements(t *testing.T) {
+	tier, _, _, _ := newTestTier(t, Config{Hot: "hot", Cold: []string{"cold"}})
+	tier.mu.Lock()
+	statePath := tier.statePath
+	tier.db.Close()
+	tier.mu.Unlock()
+
+	reopened, err := openDB(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tier.mu.Lock()
+	tier.db = reopened
+	tier.mu.Unlock()
+
+	// The stale statements are bound to the closed connection, so any
+	// write-through fails — the failure the recovery path used to leave
+	// behind. (The bytes are already in hot under a tmp key; harmless.)
+	if _, err := tier.PutObject(context.Background(), "bkt", "k", strings.NewReader("data"), 4, PutOpts{}); err == nil {
+		t.Fatal("write through stale statements succeeded after db reopen")
+	}
+
+	// Re-prepare: all write paths must work again.
+	if err := tier.prepareStatements(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tier.PutObject(context.Background(), "bkt", "k", strings.NewReader("data"), 4, PutOpts{}); err != nil {
+		t.Fatalf("put after re-prepare: %v", err)
+	}
+	if got := getBody(t, tier, "bkt", "k"); got != "data" {
+		t.Fatalf("body after re-prepare: %q", got)
+	}
+	if err := tier.DeleteObject(context.Background(), "bkt", "k"); err != nil {
+		t.Fatalf("delete after re-prepare: %v", err)
+	}
+	mustNotExist(t, tier, "bkt", "k")
+}
+
+// errNotFoundStore wraps a Store and reports ErrNotFound on every List,
+// simulating a fresh remote pool whose backend bucket has never been
+// created (the CreateBucket/PutObject EnsureBucket path fixes it up later).
+type errNotFoundStore struct {
+	store.Store
+}
+
+func (e *errNotFoundStore) List(ctx context.Context, keyPrefix, startAfter string, maxKeys int) (store.ListOutput, error) {
+	return store.ListOutput{}, store.ErrNotFound
+}
+
+// TestReviewRebuildToleratesMissingPoolBucket — Rebuild lists every pool;
+// a backend bucket that does not exist yet (fresh s3 pool, never
+// EnsureBucket'ed) must count as an empty pool instead of aborting the
+// whole rebuild (which refused startup before any API call could create the
+// bucket).
+//
+// Discovery background: 2026-08 review — a fresh deployment with uncreated
+// cold buckets died in Rebuild with "rebuild list ... not found".
+func TestReviewRebuildToleratesMissingPoolBucket(t *testing.T) {
+	hot := store.NewMem("hot")
+	cold := &errNotFoundStore{Store: store.NewMem("cold")}
+	tr, err := New([]store.Store{hot, cold}, Config{Hot: "hot", Cold: []string{"cold"}}, t.TempDir()+"/tier.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	if err := tr.Rebuild(); err != nil {
+		t.Fatalf("rebuild with missing pool bucket: %v", err)
+	}
+	// The store must still work normally after the tolerant rebuild.
+	e := put(t, tr, "bkt", "k", "data")
+	if got := getBody(t, tr, "bkt", "k"); got != "data" {
+		t.Fatalf("body after rebuild: %q", got)
+	}
+	if e.Pool != "hot" {
+		t.Fatalf("write landed in %q", e.Pool)
+	}
+}
+
+// TestReviewMissingPoolReadsHeal — a read whose row points at a pool that
+// no longer exists must heal onto another pool holding the bytes (and
+// repoint the row), not fail with a pool-config error or nil-deref.
+//
+// Discovery background: 2026-08 review — read paths had no missing-pool
+// guard (unlike execCommand) and the first fix returned an error before
+// the heal probe could run, so dropping a pool made every resource of that
+// pool unreadable even when the bytes lived on in another pool.
+func TestReviewMissingPoolReadsHeal(t *testing.T) {
+	tier, _, cold, _ := newTestTier(t, Config{Hot: "hot", Cold: []string{"cold"}})
+	e := put(t, tier, "bkt", "k", "data")
+	tier.mu.Lock()
+	delete(tier.pools, "hot") // config dropped the hot pool
+	tier.mu.Unlock()
+	// The bytes survive on cold (a transfer had landed them there before
+	// the row pointed elsewhere).
+	if _, err := cold.Put(context.Background(), e.ID, strings.NewReader("data"), 4, "application/octet-stream", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, got, err := tier.GetObject(context.Background(), "bkt", "k", store.Range{Start: 0, End: -1})
+	if err != nil {
+		t.Fatalf("read after pool removal: %v", err)
+	}
+	defer res.Body.Close()
+	if body, err := io.ReadAll(res.Body); err != nil || string(body) != "data" {
+		t.Fatalf("healed read body %q err %v", body, err)
+	}
+	if got.Pool != "cold" {
+		t.Fatalf("row not healed onto the surviving pool: %q", got.Pool)
+	}
+	if r := tier.res[e.ID]; r.Pool != "cold" {
+		t.Fatalf("resource row not repointed: %q", r.Pool)
+	}
+}
+
+// TestReviewControlReadFailurePausesAuto — a failed control-table read
+// must fail-safe to PAUSED migration: the autoOn latch may not keep its
+// stale "enabled" value, or an admin pause would silently not hold during
+// a transient DB error (data moving inside a maintenance window). Once
+// reads succeed again the latch re-syncs (no row = default enabled).
+//
+// Discovery background: 2026-08 review — consumeControl returned early on
+// a read error, leaving autoOn at whatever the last successful poll set;
+// a `pause` then DB hiccup ran the migration anyway.
+func TestReviewControlReadFailurePausesAuto(t *testing.T) {
+	tr, _, _, _ := newTestTier(t, Config{Hot: "hot", Cold: []string{"cold"}})
+	tr.autoOn.Store(true) // healthy default: migration running
+
+	// Break the DB behind the store's back; every control read now fails.
+	tr.mu.Lock()
+	statePath := tr.statePath
+	tr.db.Close()
+	tr.mu.Unlock()
+
+	tr.consumeControl(context.Background())
+	if tr.autoOn.Load() {
+		t.Fatal("autoOn stayed enabled after a failed control read")
+	}
+
+	// The DB heals: reopen and re-consume; no auto_enabled row means the
+	// config default (enabled) applies again.
+	reopened, err := openDB(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.mu.Lock()
+	tr.db = reopened
+	tr.mu.Unlock()
+	tr.consumeControl(context.Background())
+	if !tr.autoOn.Load() {
+		t.Fatal("autoOn did not recover after the db became readable")
+	}
+}
+
+// getGateStore wraps a MemStore and parks every Get until the test
+// releases it: lets a test hold a transfer mid-copy (between its early
+// row check and its locked re-check) while the row is repointed
+// underneath it.
+type getGateStore struct {
+	*store.MemStore
+	entered chan struct{} // closed on first Get (copy phase entered)
+	release chan struct{} // test closes to let the copy proceed
+	once    sync.Once
+}
+
+func (g *getGateStore) Get(ctx context.Context, key string, rng store.Range) (store.GetResult, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+	return g.MemStore.Get(ctx, key, rng)
+}
+
+// TestReviewTransferStrayCopyReclaimed — when the transfer's re-check
+// finds the row repointed elsewhere, its freshly copied bytes at the
+// target pool are unreferenced; they must be deleted immediately (the
+// row is live, so the zero-refcount sweep will never reclaim them, and
+// heal probes the row's own pool first and never sees the stray).
+// Exception: if the row ALREADY points at the target pool, the copy IS
+// the live one and must survive.
+//
+// Discovery background: 2026-08 review — the re-check branch left the
+// stray copy in place with a comment promising the "next zero-refcount
+// sweep" would remove it; that only happens when the resource dies, so a
+// busy store (re-registration races, concurrent transfers) leaked one
+// object's bytes per race, forever.
+func TestReviewTransferStrayCopyReclaimed(t *testing.T) {
+	ctx := context.Background()
+	clk := &clock{t: time.Now()}
+	hot := store.NewMem("hot") // registered pool; wrapped in a fresh gate per case
+	cold1 := store.NewMem("cold1")
+	cold2 := store.NewMem("cold2")
+	tr, err := New([]store.Store{hot, cold1, cold2}, Config{Hot: "hot", Cold: []string{"cold1", "cold2"}}, t.TempDir()+"/tier.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	tr.SetNow(clk.now)
+
+	// newGate builds a transient from-store with the same name that parks
+	// Get: transfer only reads from.Name(), so a gate can be swapped in as
+	// the source without being a registered pool.
+	newGate := func() *getGateStore {
+		return &getGateStore{MemStore: hot, entered: make(chan struct{}), release: make(chan struct{})}
+	}
+
+	e := put(t, tr, "bkt", "k", "data")
+
+	repoint := func(pool string) {
+		tr.mu.Lock()
+		r := tr.res[e.ID]
+		r.Pool = pool
+		tr.res[e.ID] = r
+		tr.mu.Unlock()
+	}
+
+	// Case A: a concurrent actor repoints the row to cold2 while the
+	// transfer hot->cold1 is mid-copy. The transfer must reclaim its own
+	// unreferenced copy at cold1 instead of leaking it, and must not
+	// touch the row.
+	gateA := newGate()
+	done := make(chan error, 1)
+	go func() { done <- tr.transfer(ctx, e.ID, gateA, cold1) }()
+	<-gateA.entered // copy phase is in flight
+	repoint("cold2")
+	close(gateA.release)
+	if err := <-done; err != nil {
+		t.Fatalf("transfer: %v", err)
+	}
+	if _, err := cold1.Get(ctx, e.ID, store.Range{Start: 0, End: -1}); err != store.ErrNotFound {
+		t.Fatalf("stray copy at the transfer target not reclaimed: %v", err)
+	}
+	tr.mu.Lock()
+	still := tr.res[e.ID]
+	tr.mu.Unlock()
+	if still.Pool != "cold2" {
+		t.Fatalf("row moved by the transfer: %q", still.Pool)
+	}
+
+	// Case B: the row was repointed to the SAME pool the transfer is
+	// writing into — the copy IS the live copy and must survive. The row
+	// must point back at hot first or the transfer's early check bails
+	// out (returning before the copy even starts).
+	repoint("hot")
+	gateB := newGate()
+	done = make(chan error, 1)
+	go func() { done <- tr.transfer(ctx, e.ID, gateB, cold1) }()
+	<-gateB.entered
+	repoint("cold1")
+	close(gateB.release)
+	if err := <-done; err != nil {
+		t.Fatalf("transfer (case B): %v", err)
+	}
+	if _, err := cold1.Get(ctx, e.ID, store.Range{Start: 0, End: -1}); err != nil {
+		t.Fatalf("live copy deleted by the transfer: %v", err)
+	}
+	tr.mu.Lock()
+	still = tr.res[e.ID]
+	tr.mu.Unlock()
+	if still.Pool != "cold1" {
+		t.Fatalf("row not left at the live copy: %q", still.Pool)
+	}
+}
+
+// putGateStore wraps a MemStore and parks every Put until the test releases
+// it: parks a transfer after its source read completed but before its copy
+// lands at the target pool (the window in which a release sweep can run
+// ahead of the copy).
+type putGateStore struct {
+	*store.MemStore
+	entered chan struct{} // closed on first Put (copy phase reached the target)
+	release chan struct{} // test closes to let the copy land
+	once    sync.Once
+}
+
+func (g *putGateStore) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string, opts store.PutOptions) (store.ObjectInfo, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+	return g.MemStore.Put(ctx, key, r, size, contentType, opts)
+}
+
+// TestReviewTransferReleaseRaceOrphan — when the resource row is released
+// (last reference deleted) while transfer is streaming its copy, the
+// release path's sweepAll runs UNDER the content lock a moment BEFORE the
+// copy lands at the target pool, so the freshly completed copy has no row,
+// no refcount and no later cleanup (sweepOrphans enumerates rows only) —
+// it lingers on the target pool forever.
+//
+// Discovery background: 2026-08 review (second pass) — the !ok branch of
+// transfer's re-check returned early, trusting the comment that the
+// releasing path "already swept ... our copy included"; that is only true
+// when the sweep ran AFTER the copy. A release racing the copy phase
+// leaked one object's bytes per race, permanently. Fix: the !ok branch
+// deletes the copy from the target pool under the content lock (safe: a
+// concurrent re-registration of the same id writes to hot, never here, and
+// serializes behind this lock).
+func TestReviewTransferReleaseRaceOrphan(t *testing.T) {
+	ctx := context.Background()
+	hot := store.NewMem("hot")
+	cold := store.NewMem("cold")
+	tr, err := New([]store.Store{hot, cold}, Config{Hot: "hot", Cold: []string{"cold"}}, t.TempDir()+"/tier.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+
+	e := put(t, tr, "bkt", "k", "data")
+
+	gcold := &putGateStore{MemStore: cold, entered: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- tr.transfer(ctx, e.ID, hot, gcold) }()
+	<-gcold.entered // target copy is in flight, source read already done
+
+	// Delete the name row now: releaseContent drops the row and sweeps
+	// every pool — but the new copy has not landed yet, so cold still
+	// holds no bytes and the sweep deletes nothing there.
+	if err := tr.DeleteObject(ctx, "bkt", "k"); err != nil {
+		t.Fatal(err)
+	}
+	close(gcold.release)
+
+	if err := <-done; err != nil {
+		t.Fatalf("transfer: %v", err)
+	}
+	if _, err := cold.Get(ctx, e.ID, store.Range{Start: 0, End: -1}); err != store.ErrNotFound {
+		t.Fatalf("orphan copy survived the release race at the transfer target: %v", err)
+	}
+}

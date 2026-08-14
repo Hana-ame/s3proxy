@@ -133,11 +133,27 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, co
 		return store.ObjectInfo{}, fmt.Errorf("s3store: key %q has no object part", key)
 	}
 	in := &s3.PutObjectInput{
-		Bucket:        aws.String(bucket),
-		Key:           aws.String(objKey),
-		Body:          r,
-		ContentLength: aws.Int64(size),
-		Metadata:      opts.RequestedMetadata,
+		Bucket:   aws.String(bucket),
+		Key:      aws.String(objKey),
+		Body:     r,
+		Metadata: opts.RequestedMetadata,
+	}
+	// size<0 = stream of unknown length (chunked client upload). The SDK
+	// then uses chunked transfer encoding; a ContentLength of -1 must not
+	// be sent, and the real size is counted as the bytes flow out so the
+	// index never records -1. Discovery background: 2026-08 review — the
+	// tier records info.Size verbatim, so a chunked PUT against an s3 hot
+	// pool corrupted the resource row with Size=-1 (list/range/quota math
+	// all break); the local pool recomputed the size itself, hiding the
+	// bug in every local-hot deployment.
+	actualSize := size
+	var counting *countingReader
+	if size < 0 {
+		counting = &countingReader{r: r}
+		in.ContentLength = nil
+		in.Body = counting
+	} else {
+		in.ContentLength = aws.Int64(size)
 	}
 	if contentType != "" {
 		in.ContentType = aws.String(contentType)
@@ -152,18 +168,34 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, co
 	if err != nil {
 		return store.ObjectInfo{}, err
 	}
+	if counting != nil {
+		actualSize = counting.n
+	}
 	etag := ""
 	if out.ETag != nil {
 		etag = *out.ETag
 	}
 	return store.ObjectInfo{
 		Key:          key,
-		Size:         size,
+		Size:         actualSize,
 		ETag:         etag,
 		ContentType:  contentType,
 		LastModified: time.Now(),
 		StorageClass: orDefault(opts.StorageClass, "STANDARD"),
 	}, nil
+}
+
+// countingReader counts the bytes read from the wrapped stream (used to
+// recover the true object size of an unknown-length upload).
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
 }
 
 func orDefault(v, def string) string {
@@ -176,7 +208,14 @@ func orDefault(v, def string) string {
 func (s *Store) Get(ctx context.Context, key string, rng store.Range) (store.GetResult, error) {
 	bucket, objKey := s.splitKey(key)
 	in := &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(objKey)}
-	if rng.Start >= 0 {
+	// Only send a Range header for actual partial reads. A full read
+	// ({0,-1}) used to be sent as "bytes=0-", which real S3/MinIO/R2
+	// answer with 416 RequestedRangeNotSatisfiable on 0-byte objects —
+	// an empty object migrated to a cold s3 pool became permanently
+	// unreadable (500). Discovery background: 2026-08 review — the local
+	// test double and memS3 fake tolerated "bytes=0-" on empty bodies,
+	// so no test caught it.
+	if rng.Start > 0 || rng.End >= 0 {
 		// AWS range format "bytes=start-end"; open-ended range (End<0)
 		// becomes "bytes=start-".
 		rs := "bytes=" + strconv.FormatInt(rng.Start, 10) + "-"

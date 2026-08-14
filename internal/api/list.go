@@ -225,6 +225,17 @@ type deleteResultXML struct {
 // handleDeleteObjects implements POST ?delete, the multi-object delete
 // protocol rclone and aws s3api use for bulk removal.
 func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, requestID, bucket string) {
+	// AWS answers NoSuchBucket for a missing target bucket; the tier's
+	// DeleteObject is idempotent and would otherwise report every key as
+	// deleted. Discovery background: 2026-08 review.
+	if err := s.tier.HeadBucket(r.Context(), bucket); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, errNotFoundBucket(bucket), requestID)
+			return
+		}
+		writeError(w, r, fmtErr("%v", err), requestID)
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
 	if err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)

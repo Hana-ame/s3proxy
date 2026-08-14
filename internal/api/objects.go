@@ -23,6 +23,19 @@ import (
 
 // serveObject dispatches one object-scoped request.
 func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string, q url.Values) {
+	// Every object op requires the bucket to exist; AWS answers
+	// NoSuchBucket (404) otherwise. Without the gate the tier lazily
+	// auto-created the bucket on first write, so a typo'd PUT silently
+	// minted a bucket and GETs on a missing bucket reported NoSuchKey.
+	// Discovery background: 2026-08 review.
+	if err := s.tier.HeadBucket(r.Context(), bucket); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, errNotFoundBucket(bucket), requestID)
+			return
+		}
+		writeError(w, r, fmtErr("%v", err), requestID)
+		return
+	}
 	// Every uploadId below is used in filesystem paths by the multipart
 	// staging area; a non-hex id (path traversal, arbitrary bytes) is
 	// answered NoSuchUpload before any path is built. Discovery
@@ -391,6 +404,17 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, reques
 		// S3 replaces the object with itself; rclone's copy of an object
 		// onto itself hits this path. The mapping insert below is
 		// idempotent in refcount terms: same content id, no double count.
+	}
+	// A missing source BUCKET is NoSuchBucket, not NoSuchKey (the tier
+	// would report the latter for an absent source row). Discovery
+	// background: 2026-08 review.
+	if err := s.tier.HeadBucket(r.Context(), srcBucket); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, r, errNotFoundBucket(srcBucket), requestID)
+			return
+		}
+		writeError(w, r, fmtErr("%v", err), requestID)
+		return
 	}
 
 	e, err := s.tier.CopyObject(r.Context(), bucket, key, srcBucket, srcKey)

@@ -24,6 +24,10 @@ const (
 	iso8601Basic    = "20060102T150405Z"
 	yyyymmdd        = "20060102"
 	timeSkewWindow  = 15 * time.Minute
+
+	// maxPresignExpires is the AWS maximum lifetime for a presigned URL
+	// in seconds (7 days); URLs demanding more are rejected outright.
+	maxPresignExpires = 604800
 )
 
 // verifySigV4 validates the SigV4 signature on r using the shared client
@@ -129,6 +133,15 @@ func verifyQuerySig(r *http.Request, creds map[string]string, now time.Time) (st
 	}
 	expires, err := strconv.ParseInt(expiresStr, 10, 64)
 	if err != nil {
+		return "", false
+	}
+	// AWS caps presigned-URL lifetime at 7 days (and demands >= 1s);
+	// enforcing both server-side protects this endpoint from URLs that
+	// the SDKs would never produce. Discovery background: 2026-08
+	// review — verifyQuerySig accepted any expiry, so a hand-built URL
+	// stayed valid "forever" (expiry = huge number), and expires=0
+	// replayed as already-valid.
+	if expires > maxPresignExpires || expires < 1 {
 		return "", false
 	}
 	if now.Before(signingTime.Add(-timeSkewWindow)) || now.After(signingTime.Add(time.Duration(expires)*time.Second)) {

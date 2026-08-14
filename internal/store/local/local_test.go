@@ -4,8 +4,10 @@ package local
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"s3proxy/internal/store"
 )
@@ -99,5 +101,59 @@ func TestPutGetDeleteRoundTrip(t *testing.T) {
 	}
 	if _, err := s.Head(ctx, "b/k.txt"); err != store.ErrNotFound {
 		t.Fatalf("head after delete: %v", err)
+	}
+}
+
+// TestRemoveStaleTempsStagingFiles — interrupted writes leave ".tmp"
+// staging files; the sweep must delete only those older than the age, keep
+// in-flight ones (fresh mtime) and never touch real objects or sidecars.
+//
+// Discovery background: 2026-08 review — the sweeps existed (tier.Run and
+// the standalone s3-store both call RemoveStaleTemps) but had no test
+// locking the age semantics; an earlier version deleted any ".tmp" file
+// regardless of age, killing the staging file of uploads slower than one
+// sweep period (see the tmpCleanupAge comments in tier.go and main.go).
+func TestRemoveStaleTempsStagingFiles(t *testing.T) {
+	s, err := New("local", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := s.Put(ctx, "b/k", strings.NewReader("data"), 4, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureBucket(ctx, "b2"); err != nil {
+		t.Fatal(err)
+	}
+
+	root := s.root
+	stale := root + "/b2/k.tmp"
+	fresh := root + "/b2/k2.tmp"
+	for _, p := range []string{stale, fresh} {
+		if err := os.WriteFile(p, []byte("partial"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RemoveStaleTemps(24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("stale tmp survived: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh tmp was deleted: %v", err)
+	}
+	if got, err := s.Get(ctx, "b/k", store.Range{}); err != nil {
+		t.Fatalf("real object damaged: %v", err)
+	} else {
+		got.Body.Close()
+	}
+	if _, err := s.Head(ctx, "b/k"); err != nil {
+		t.Fatalf("sidecar damaged: %v", err)
 	}
 }

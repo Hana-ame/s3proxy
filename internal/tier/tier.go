@@ -200,6 +200,33 @@ type TieredStore struct {
 // SetNow injects a test clock. Not for production use.
 func (t *TieredStore) SetNow(fn func() time.Time) { t.now = fn }
 
+// prepareStatements (re)creates the six write-through statement handles on
+// t.db. Called at New() and AGAIN after the corrupt-index recovery reopens
+// the database: the first batch is bound to the closed connection, and
+// leaving them dead would make every subsequent write fail with "database
+// is closed" — the recovery path would silently turn the proxy read-only.
+// Discovery background: 2026-08 review — the reopen branch never
+// re-prepared, so a recovered proxy 500ed on all mutations (PUT/COPY/
+// DELETE) until restarted.
+func (t *TieredStore) prepareStatements() error {
+	statements := map[string]**sql.Stmt{
+		"upObj":     &t.upObj,
+		"delObj":    &t.delObj,
+		"upRes":     &t.upRes,
+		"delRes":    &t.delRes,
+		"upBucket":  &t.upBucket,
+		"delBucket": &t.delBucket,
+	}
+	for name, stmt := range statements {
+		var err error
+		*stmt, err = t.db.Prepare(stmtSQL(name))
+		if err != nil {
+			return fmt.Errorf("tier: prepare %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 // openDB opens (creating if needed) the SQLite index store with WAL mode
 // and a single connection. Single connection matters: SQLite serializes
 // writers with SQLITE_BUSY under a pooled connection set, and every write
@@ -322,20 +349,9 @@ func New(pools []store.Store, cfg Config, statePath string) (*TieredStore, error
 		db.Close()
 		return nil, fmt.Errorf("tier: init schema: %w", err)
 	}
-	statements := map[string]**sql.Stmt{
-		"upObj":     &t.upObj,
-		"delObj":    &t.delObj,
-		"upRes":     &t.upRes,
-		"delRes":    &t.delRes,
-		"upBucket":  &t.upBucket,
-		"delBucket": &t.delBucket,
-	}
-	for name, stmt := range statements {
-		*stmt, err = db.Prepare(stmtSQL(name))
-		if err != nil {
-			db.Close()
-			return nil, fmt.Errorf("tier: prepare %s: %w", name, err)
-		}
+	if err := t.prepareStatements(); err != nil {
+		db.Close()
+		return nil, err
 	}
 	if !needsRebuild {
 		if err := t.loadIndex(); err != nil {
@@ -358,6 +374,13 @@ func New(pools []store.Store, cfg Config, statePath string) (*TieredStore, error
 			if _, err := t.db.Exec(schemaSQL); err != nil {
 				t.db.Close()
 				return nil, fmt.Errorf("tier: recreate schema: %w", err)
+			}
+			// The statement handles were prepared against the closed
+			// connection; without re-preparing, every upsert fails after
+			// recovery (see prepareStatements).
+			if err := t.prepareStatements(); err != nil {
+				t.db.Close()
+				return nil, err
 			}
 			needsRebuild = true
 		}
@@ -403,8 +426,13 @@ ON CONFLICT(id) DO UPDATE SET
 	case "delRes":
 		return `DELETE FROM resources WHERE id = ?`
 	case "upBucket":
+		// created is immutable once recorded: overwriting it on every
+		// write would drift ListBuckets' CreationDate forward with each
+		// PUT. Only CreateBucket/first-seen call this, so DO NOTHING is
+		// the whole statement. Discovery background: 2026-08 review,
+		// second pass — the upsert refreshed created per put.
 		return `INSERT INTO buckets (bucket, created) VALUES (?, ?)
-ON CONFLICT(bucket) DO UPDATE SET created=excluded.created`
+ON CONFLICT(bucket) DO NOTHING`
 	case "delBucket":
 		return `DELETE FROM buckets WHERE bucket = ?`
 	}
@@ -420,10 +448,22 @@ func (t *TieredStore) colds() []store.Store {
 	return res
 }
 
+// allPools returns every configured pool in probe order (hot first).
+// Nil entries are skipped: after a config change dropped a pool, the map
+// lookups t.hot()/t.colds() yield nil for the removed names, and sweepAll
+// and heal iterate this slice — calling methods on the nil stores would
+// panic. Discovery background: 2026-08 review — heal's missing-pool path
+// dereferenced a nil store from allPools.
 func (t *TieredStore) allPools() []store.Store {
 	res := []store.Store{t.hot()}
 	res = append(res, t.colds()...)
-	return res
+	out := res[:0]
+	for _, p := range res {
+		if p != nil {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func fullKey(bucket, key string) string { return bucket + "/" + key }
@@ -619,6 +659,19 @@ func (t *TieredStore) Rebuild() error {
 		for {
 			pg, err := p.List(context.Background(), "", startAfter, 1000)
 			if err != nil {
+				// A missing backend bucket (fresh s3 pool, never
+				// EnsureBucket'ed) reports ErrNotFound — it has no
+				// entries, so treat it as an empty pool instead of
+				// refusing to start. Discovery background: 2026-08
+				// review — a fresh deployment with uncreated cold
+				// buckets died in Rebuild with "rebuild list ... not
+				// found", before any API call could create them.
+				// CreateBucket/PutObject's EnsureBucket later fixes the
+				// bucket up.
+				if errors.Is(err, store.ErrNotFound) {
+					log.Printf("tier: rebuild: pool %s bucket not found, treating as empty", p.Name())
+					break
+				}
 				return fmt.Errorf("tier: rebuild list %s: %w", p.Name(), err)
 			}
 			for _, it := range pg.Entries {
@@ -888,14 +941,25 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 	}
 	t.mu.Lock()
 	t.idx[fk] = o
-	t.buckets[bucket] = now
+	// The bucket's created timestamp is set on FIRST encounter and then
+	// frozen: rewriting it per put would drift ListBuckets' CreationDate
+	// with every write (a bucket "created" last Tuesday reporting
+	// yesterday). Discovery background: 2026-08 review, second pass —
+	// t.buckets[bucket] was refreshed (and mirrored) on every PutObject.
+	firstSeen := false
+	if _, ok := t.buckets[bucket]; !ok {
+		t.buckets[bucket] = now
+		firstSeen = true
+	}
 	if err := t.upsertObjLocked(fk, o); err != nil {
 		t.mu.Unlock()
 		return Entry{}, err
 	}
-	if err := t.upBucketLocked(bucket, now); err != nil {
-		t.mu.Unlock()
-		return Entry{}, err
+	if firstSeen {
+		if err := t.upBucketLocked(bucket, now); err != nil {
+			t.mu.Unlock()
+			return Entry{}, err
+		}
 	}
 	t.mu.Unlock()
 	return e, nil
@@ -1175,12 +1239,29 @@ func (t *TieredStore) GetObject(ctx context.Context, bucket, key string, rng sto
 	}
 	// The row's pool may have vanished from the config (pool removed while
 	// the index still references it): nil-deref crash instead of a clean
-	// error. Discovery background: 2026-08 review — reads had no guard,
-	// unlike execCommand which checks `pool no longer configured`. The
-	// heal probe below recovers such rows when the bytes exist elsewhere.
+	// error, or — the more useful recovery — heal repoints the row to a
+	// pool that still holds the bytes. Discovery background: 2026-08
+	// review — reads had no guard, unlike execCommand which checks `pool
+	// no longer configured`; the first version returned an error before
+	// the heal probe below could run, so a config change dropping a pool
+	// made every resource of that pool unreadable even when the bytes
+	// lived on in another pool.
 	pool, ok := t.pools[e.Pool]
 	if !ok {
-		return store.GetResult{}, e, fmt.Errorf("tier: pool %q no longer configured", e.Pool)
+		healed, hErr := t.heal(ctx, e.ID)
+		if hErr != nil {
+			return store.GetResult{}, e, fmt.Errorf("tier: pool %q no longer configured", e.Pool)
+		}
+		e.Pool = healed.Pool
+		res, err := t.pools[healed.Pool].Get(ctx, e.ID, rng)
+		if err != nil {
+			return store.GetResult{}, e, err
+		}
+		t.touch(fk, e.ID)
+		if t.promoteOnAccess() && e.Pool != t.cfg.Hot {
+			t.startPromote(context.WithoutCancel(ctx), e.ID)
+		}
+		return res, e, nil
 	}
 	res, err := pool.Get(ctx, e.ID, rng)
 	if err != nil {
@@ -1198,11 +1279,7 @@ func (t *TieredStore) GetObject(ctx context.Context, bucket, key string, rng sto
 		}
 	}
 	t.touch(fk, e.ID)
-	promote := t.cfg.PromoteOnAccess
-	if ov := t.ov.Load(); ov != nil && ov.PromoteOnAccess != nil {
-		promote = *ov.PromoteOnAccess
-	}
-	if promote && e.Pool != t.cfg.Hot {
+	if t.promoteOnAccess() && e.Pool != t.cfg.Hot {
 		// Detach from the request context: the client may hang up while
 		// the read-through promotion is still copying, and a cancelled
 		// promote never retries — the object would stay cold despite
@@ -1214,6 +1291,16 @@ func (t *TieredStore) GetObject(ctx context.Context, bucket, key string, rng sto
 	return res, e, nil
 }
 
+// promoteOnAccess resolves the promote knob: control override wins over
+// the config value.
+func (t *TieredStore) promoteOnAccess() bool {
+	promote := t.cfg.PromoteOnAccess
+	if ov := t.ov.Load(); ov != nil && ov.PromoteOnAccess != nil {
+		promote = *ov.PromoteOnAccess
+	}
+	return promote
+}
+
 // HeadObject mirrors GetObject without a body.
 func (t *TieredStore) HeadObject(ctx context.Context, bucket, key string) (Entry, error) {
 	fk := fullKey(bucket, key)
@@ -1221,12 +1308,18 @@ func (t *TieredStore) HeadObject(ctx context.Context, bucket, key string) (Entry
 	if err != nil {
 		return e, err
 	}
-	// Same missing-pool guard as GetObject: a config change dropping a
-	// pool must not nil-deref on the read path. Discovery background:
-	// 2026-08 review.
+	// Same missing-pool recovery as GetObject: a config change dropping a
+	// pool must not nil-deref on the read path, and the bytes may still
+	// be live in another pool. Discovery background: 2026-08 review.
 	pool, ok := t.pools[e.Pool]
 	if !ok {
-		return e, fmt.Errorf("tier: pool %q no longer configured", e.Pool)
+		healed, hErr := t.heal(ctx, e.ID)
+		if hErr != nil {
+			return e, fmt.Errorf("tier: pool %q no longer configured", e.Pool)
+		}
+		e.Pool = healed.Pool
+		t.touch(fk, e.ID)
+		return e, nil
 	}
 	_, err = pool.Head(ctx, e.ID)
 	if err != nil {
@@ -1733,6 +1826,14 @@ func (t *TieredStore) consumeControl(ctx context.Context) {
 	rows, err := t.db.QueryContext(ctx, `SELECT k, v FROM control`)
 	if err != nil {
 		log.Printf("tier: control read: %v", err)
+		// Fail-safe: the control state is UNKNOWN, so background
+		// migration must not keep running on a latched "enabled" — an
+		// admin pause must hold even across a transient read failure
+		// (it would otherwise move data inside its maintenance
+		// window). Migration stays paused until the next successful
+		// read re-applies the rows. Discovery background: 2026-08
+		// review — a failed read left autoOn at its stale value.
+		t.autoOn.Store(false)
 		return
 	}
 	defer rows.Close()
@@ -1749,6 +1850,7 @@ func (t *TieredStore) consumeControl(ctx context.Context) {
 		var k, v string
 		if err := rows.Scan(&k, &v); err != nil {
 			log.Printf("tier: control read: %v", err)
+			t.autoOn.Store(false) // same fail-safe as above
 			return
 		}
 		switch k {
@@ -1777,6 +1879,7 @@ func (t *TieredStore) consumeControl(ctx context.Context) {
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("tier: control read: %v", err)
+		t.autoOn.Store(false) // same fail-safe as above
 		return
 	}
 	if !autoEnabledSeen {
@@ -2088,10 +2191,44 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 	// repoint the row or delete the fresh copy.
 	t.mu.Lock()
 	cur, ok := t.res[id]
-	if !ok || cur.Pool != from.Name() {
+	if !ok {
+		// Resource released while we copied: the release path's sweepAll
+		// ran under the content lock BEFORE our copy landed here (the
+		// copy is written without any lock), so the bytes we just
+		// finished at `to` have no row, no refcount and no cleanup path
+		// (sweepOrphans enumerates rows only) — they would linger on the
+		// pool forever. Delete them now, still under the content lock: a
+		// concurrent re-registration of the same id cannot have bytes
+		// here (fresh writes go to hot; the lock serializes it behind
+		// this delete). Discovery background: 2026-08 review, second
+		// pass — the old comment claimed the releasing path "already
+		// swept ... our copy included", which only holds when the sweep
+		// ran AFTER the copy; a release racing the copy phase leaked one
+		// copy per race (TestReviewTransferReleaseRaceOrphan).
 		t.mu.Unlock()
-		// Leave the stray copy at `to`; the next zero-refcount sweep
-		// removes it, or a future transfer finds it via heal.
+		if err := to.Delete(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+			log.Printf("tier: transfer %s: cleanup orphan copy at %s: %v", shortID(id), to.Name(), err)
+		}
+		return nil
+	}
+	if cur.Pool != from.Name() {
+		// A concurrent PutObject/transfer repointed the row while we
+		// copied. Our fresh copy at `to` is unreferenced — delete it so
+		// it does not linger forever (the row is LIVE, so sweepOrphans
+		// never touches it; heal probes the row's own pool first and
+		// finds the canonical copy, never the stray). Discovery
+		// background: 2026-08 review — the old comment promised "the
+		// next zero-refcount sweep removes it", which only happens when
+		// the resource dies; a busy store leaked a copy per race.
+		// Exception: if the row already points at `to`, our copy IS (or
+		// overwrote) the live copy — deleting it would be data loss.
+		toName := to.Name()
+		t.mu.Unlock()
+		if cur.Pool != toName {
+			if err := to.Delete(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
+				log.Printf("tier: transfer %s: cleanup stray copy at %s: %v", shortID(id), toName, err)
+			}
+		}
 		return nil
 	}
 	cur.Pool = to.Name()

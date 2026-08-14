@@ -99,6 +99,12 @@ func TestReviewBadDigestNoTierWrite(t *testing.T) {
 // cleanupStale(), invoked on upload initiation and part upload.
 func TestReviewStaleUploadCleanup(t *testing.T) {
 	ts, srv, _ := newTestServer(t, "hot", "cold", tier.Config{Hot: "hot", Cold: []string{"cold"}})
+	// Initiate-multipart on a missing bucket answers NoSuchBucket (the
+	// serveObject gate added in the 2026-08 review), so the bucket must
+	// exist first — same as any real S3 client.
+	if resp := doSigned(t, "PUT", ts.URL+"/bkt", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create bucket: %d", resp.StatusCode)
+	}
 
 	// Old upload whose parts must be purged.
 	old := &uploadMeta{
@@ -637,4 +643,75 @@ func TestReviewMultipartUploadScope(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+}
+
+// TestReviewMissingBucketNoSuchBucket — every existing object/bucket
+// operation against a bucket that was never created must consistently
+// answer 404 NoSuchBucket, and must NOT leave any trace behind (the lazy
+// creation inside the tier must stay unreachable from the API layer).
+//
+// Discovery background: 2026-08 review — without a HeadBucket gate,
+// PUT/GET/HEAD/DELETE on a missing bucket went into the tier's lazy
+// CreateBucket path: the requested bucket was silently created and the
+// object PUT succeeded, while a plain client that created nothing then
+// watched its ListBuckets fill up with ghosts (and a missing bucket could
+// be written to, never answered 404). One such path (list v1/v2) had a
+// gate, so behavior differed per operation. Fix: a uniform
+// t.HeadBucket(...) -> NoSuchBucket gate on serveObject /
+// handleCopyObject / handleDeleteObjects.
+func TestReviewMissingBucketNoSuchBucket(t *testing.T) {
+	ts, srv, _ := newTestServer(t, "hot", "cold", tier.Config{Hot: "hot", Cold: []string{"cold"}})
+
+	// Uniform 404 NoSuchBucket across every operation that reads or
+	// writes through a bucket that was never created.
+	cases := []struct {
+		label, method, url string
+	}{
+		{"object PUT", "PUT", ts.URL + "/nobkt/k"},
+		{"object GET", "GET", ts.URL + "/nobkt/k"},
+		{"object HEAD", "HEAD", ts.URL + "/nobkt/k"},
+		{"object DELETE", "DELETE", ts.URL + "/nobkt/k"},
+		{"initiate multipart", "POST", ts.URL + "/nobkt/k?uploads"},
+		{"bulk delete", "POST", ts.URL + "/nobkt?delete="},
+		{"bucket HEAD", "HEAD", ts.URL + "/nobkt"},
+	}
+	for _, c := range cases {
+		resp := doSigned(t, c.method, c.url, nil, nil)
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s: status %d, want 404", c.label, resp.StatusCode)
+		}
+		// HEAD responses carry no error body (real S3 behaves the same),
+		// only the status code distinguishes them.
+		if c.method != "HEAD" {
+			if code := errCode(t, resp); code != "NoSuchBucket" {
+				t.Fatalf("%s: code %q, want NoSuchBucket", c.label, code)
+			}
+		} else {
+			readAll(t, resp)
+		}
+	}
+
+	// The lazy CreateBucket inside the tier must be unreachable from the
+	// API layer: the bucket may not materialize behind any of the above.
+	resp := doSigned(t, "GET", ts.URL+"/", nil, nil)
+	list := readAll(t, resp)
+	if strings.Contains(list, "nobkt") {
+		t.Fatalf("missing bucket leaked into ListBuckets: %s", list)
+	}
+	if err := srv.tier.HeadBucket(context.Background(), "nobkt"); err == nil {
+		t.Fatal("bucket was lazily created by the API layer")
+	}
+}
+
+// errCode extracts the S3 <Code> element from an error response body.
+func errCode(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body := readAll(t, resp)
+	var e struct {
+		Code string `xml:"Code"`
+	}
+	if err := xml.Unmarshal([]byte(body), &e); err != nil {
+		t.Fatalf("parse error body %q: %v", body, err)
+	}
+	return e.Code
 }
