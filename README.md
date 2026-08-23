@@ -6,15 +6,78 @@
 - 后台循环把空闲超过 `cold_after`(或超出热池字节配额)的对象迁到任意多个"冷池"(远程 S3 兼容服务,如 Cloudflare R2、MinIO,或额外的本地池)
 - 冷对象的读取可以自动提升回热池(`promote_on_access`)
 
-## 特性
+## 功能报告
 
-- **完整 S3 API**:SigV4 签名认证、bucket/object CRUD、ListObjects(prefix/delimiter 分页)、CopyObject、Multipart 上传、批量删除,支持 path-style 与 virtual-host style 寻址
-- **内容去重**:对象按 sha256 内容寻址,同一内容上传到不同 key 只存一份;Copy 是零字节移动的纯映射插入;同内容重传/自拷贝不增加引用计数,最终删除后字节被完整清除
-- **完整性校验**:上传带 `Content-MD5` 时在**写入前**校验,不匹配直接拒绝(400 BadDigest)且不留下任何痕迹,旧对象不受影响——与 AWS 语义一致
-- **热/冷分层**:本地磁盘当缓冲,远程对象存储当冷层,冷读自动提升(类缓存 read-through)
-- **崩溃安全**:SQLite(WAL)索引实时落盘,重启不会瞬时清空热池;迁移中断可自愈(读时自动探测其他池);分片上传暂存超过 24h 自动清理,磁盘不会被中断的会话耗尽
-- **无管理端口的控制面**:外部程序直接通过 SQLite 表控制引擎(暂停迁移、改策略、强制迁移/提升),哨兵文件触发毫秒级生效——详见 [CONTROL.md](CONTROL.md)
-- **纯 Go、无 cgo**;CI 带 `-race` 全量测试,标签 `v*` 自动发布多平台二进制
+### 1. S3 API 兼容面(完整 SigV4)
+
+**认证**
+- SigV4 签名:支持 `Authorization` 头签名与 query-string 预签名 URL(浏览器直链,最长 7 天,按 AWS 上限);`UNSIGNED-PAYLOAD` 直传
+- 多组客户端凭据 `client_creds`(ak→sk 列表),按签名匹配
+- CORS:预检/响应宽松放行(浏览器预签名 URL 场景),OPTIONS 免认证
+
+**桶操作**
+| 操作 | 说明 |
+|---|---|
+| PUT `/bucket` | CreateBucket(已存在返回 409 BucketAlreadyExists;忽略 body 里的 LocationConstraint,桶一律建在配置的池上) |
+| GET `/bucket` | ListObjects:v1(`marker`)与 v2(`list-type=2`、`continuation-token`、`start-after`)双版本,`prefix`/`delimiter`/`max-keys` 分页(含 `max-keys=0`) |
+| HEAD `/bucket` | HeadBucket |
+| DELETE `/bucket` | DeleteBucket(非空返回 409 BucketNotEmpty) |
+| GET `/?location` | 返回配置的 region |
+| GET `/?versioning` | 报告 `Suspended`(未实现版本控制,客户端探测即可继续) |
+| GET `/?uploads` | ListMultipartUploads |
+| POST `/?delete` | 批量删除(请求体 ≤2MB,返回每个 key 的删除/错误) |
+| `?tagging`/`?acl`/`?policy`/`?cors`/`?lifecycle`/`?versions` | 未实现,返回标准 `NotImplemented`(不会静默落到列表) |
+
+**对象操作**
+- **PUT**:流式写入,支持 `Content-MD5` 写入前校验(不匹配 → 400 BadDigest,不留任何痕迹、不碰旧对象);`x-amz-meta-*` 元数据、`x-amz-storage-class`、`Content-Type`;未知长度(`Transfer-Encoding: chunked`)上传;**aws-chunked 流式校验和解码**(`STREAMING-UNSIGNED-PAYLOAD-TRAILER`,新版 AWS SDK 默认):自动解帧存原始字节,CRC32/CRC32C/SHA1/SHA256 trailer 不匹配返回 BadDigest
+- **GET/HEAD**:单区间 Range(`bytes=a-b`/`a-`/`-n` 后缀)、越界 416 InvalidRange(带 `Content-Range: bytes */size`);条件请求 `If-Match`/`If-None-Match`/`If-Modified-Since`/`If-Unmodified-Since`(304/412 语义与 AWS 一致,支持 `*` 与 etag 列表)
+- **CopyObject**(`PUT ?x-amz-copy-source`):同池/跨池复制,**零字节移动的纯映射插入**;自拷贝(refcount net zero)与 rclone 自拷场景安全;源缺失区分 NoSuchBucket/NoSuchKey
+- **DELETE**:删除 key,释放旧内容引用
+- **Multipart**:`POST ?uploads` 创建、`PUT ?partNumber&uploadId` 上传分片、`PUT ?partNumber&uploadId`+copy-source 分片复制(带 `x-amz-copy-source-range` 区间)、`POST ?uploadId` 完成(校验客户端提供的各分片 ETag)、`DELETE ?uploadId` 中止(重复中止返回 404 NoSuchUpload)、`GET ?uploadId` 列分片(`part-number-marker`/`max-parts`);分片暂存超过 24h 自动清理,磁盘不会被中断的会话耗尽
+
+**寻址**
+- path-style 与 virtual-host style(`base_host`,带端口也不回退 path-style)
+- key 保留 `%2F`、空段、结尾斜杠(与 S3 key 语义一致)
+
+### 2. 热/冷分层与内容去重
+
+- **内容寻址**:对象按 sha256 内容寻址,同一内容上传到不同 key 在全部池中只存一份
+- **引用计数**:多个 key 引用同一 id;覆盖/删除按 refcount 释放,最后一次引用消失时从**所有池**清除字节(无对象版本)
+- **去重**:同内容重传 → 丢弃刚写入的字节、refcount++(同 key 重传/自拷贝 net zero,不膨胀)
+- **迁移**:后台循环按资源评估——idle 超过 `cold_after` 或超出热池配额(`max_hot_bytes`)的对象,按最久未访问排序迁往冷池(多冷池 round-robin)
+- **冷读提升**:`promote_on_access` 开启时冷对象读取自动迁回热池;同一 id 的并发提升由 singleflight 合并为一次传输
+- **读时自愈**:持有池 miss 时自动探测其他池(迁移中途崩溃的恢复路径)
+- **存储类透传**:`x-amz-storage-class` 随对象存取,S3 冷池按原类回写
+
+### 3. 一致性保证
+
+- 名字层(key)与内容层(id)两级细粒度锁,所有操作按固定顺序取锁(防 ABBA 死锁)
+- 引用计数只在 `t.mu` 下变更;释放/迁移/sweep 在内容锁下执行并锁下 re-check——sweep 与并发重注册互斥,不可能误删刚注册的新字节
+- 传输先拷贝到目标池、再翻转索引、最后删源,读者任何时刻读到完整字节
+- 启动按名字层重建引用计数,修复崩溃窗口残留的幻影引用;`refs=0` 孤儿由周期扫描回收
+
+### 4. 崩溃安全与自愈
+
+- **SQLite(WAL)索引**实时落盘:重启不会瞬时清空热池,迁移状态、refcount 全部可恢复
+- **原子写**:本地池字节与元数据都是 temp 文件 + rename,读者永远看不到半写对象;中断 PUT 不损坏旧对象
+- **暂存残片清扫**:所有池(热+冷,本地与 S3)每周期清理 24h 未动的暂存残片——`tmp/` 下 32/64 位 hex 命名(含 `.tmp`/`.meta.json` 后缀)与本地池根目录 `<id>.tmp`;形状门控,用户对象(即使名字以 `.tmp` 结尾)不误删
+- **优雅停机**:SIGTERM/SIGINT 等待在途请求最多 30s,再按 Ctrl-C 强制退出
+- **迁移中断**:字节已在目标池的残片由索引自愈(读时探测)或 Rebuild 回收,不会丢数据
+
+### 5. 存储后端(可插拔)
+
+| 后端 | 说明 |
+|---|---|
+| `local` | 本地文件系统:原子写、sidecar 元数据、Range 服务、chunked 未知长度;也提供独立二进制 `s3-store` 把该池暴露为 S3 端点(池在另一台机器时) |
+| `s3` | 任意 S3 兼容服务(Cloudflare R2、MinIO、AWS……):prefix 模式单远程桶存全部内容 id;`insecure` 跳过 TLS、`timeout` 每请求超时;`region` 必填(R2 填 `auto`);CreateBucket 的 LocationConstraint 按服务端能力发送 |
+
+### 6. 控制面与运维
+
+- **无 HTTP 管理端口**:`state_dir/tier.db`(SQLite)即全部状态与控制面——`control(k,v)` 运行时策略覆盖、`commands(seq,verb,arg)` 一次性操作,写后 touch 哨兵文件毫秒级生效(兜底 60s 轮询)
+- **s3-admin CLI**:`status` / `pause` / `resume` / `set --cold-after= --max-hot-bytes=` / `migrate` / `promote`
+- **配置校验**:启动时拒绝非法组合——s3 池缺 `region`(R2 提示填 `auto`)、缺 `bucket`、per-bucket 模式(与去重冲突)、未知后端;错误在启动时报出而不是首个请求 403
+- **重建**:`Rebuild()` 从池列表恢复内容层,名字层不可恢复(refs=-1 标记不会被误删)——建议定期备份 `tier.db`
+- **CI**:gofmt / vet / `-race` 全量测试;`v*` 标签自动发布 linux(amd64/arm64)、windows(amd64)、darwin(arm64) 二进制
 
 ## 架构
 
@@ -96,7 +159,7 @@ go build ./cmd/s3-proxy ./cmd/s3-store ./cmd/s3-admin
     "cold": ["r2-cold"],
     "cold_after": "720h",
     "scan_interval": "1h",
-    "max_hot_bytes": "0",
+    "max_hot_bytes": 0,
     "promote_on_access": true
   }
 }
@@ -126,6 +189,7 @@ s3-admin state/tier.db status
 | `base_host` | 开启 virtual-host 寻址(如 `s3.example.com`,bucket 走 `mybucket.s3.example.com`) | 空 = 仅 path-style |
 | `state_dir` | 索引 `tier.db` + 分片上传暂存(暂存超过 24h 自动清理) | `state` |
 | `client_creds` | 客户端 ak/sk 列表 | 必填,至少一对 |
+| `max_object_bytes` | 单对象大小上限(字节),PUT / UploadPart / Complete 总量三处强制;0 = 不限。冷池链路有单请求体积上限时(如 Cloudflare 隧道 100MB)应设置,否则超限对象永远卡在热池无法迁移 | `0` |
 
 **pools**(可多个,名字唯一):
 
@@ -134,7 +198,7 @@ s3-admin state/tier.db status
 | `name` | 池名,被 `tiering.hot/cold` 引用 |
 | `backend` | `local` 或 `s3` |
 | `path` | local:数据目录 |
-| `endpoint` / `region` / `bucket` / `ak` / `sk` | s3:远程服务配置;`bucket` 必填(prefix 模式) |
+| `endpoint` / `region` / `bucket` / `ak` / `sk` | s3:远程服务配置;`bucket` 必填(prefix 模式),`region` 必填(Cloudflare R2 填 `auto`)|
 | `insecure` / `timeout` | s3:跳过 TLS 校验 / 每请求超时 |
 
 **tiering**:
@@ -174,11 +238,14 @@ go test -race -count=1 ./...
 go vet ./...
 ```
 
-回归测试约定:每个防御性/回归测试的 doc comment 都标注「发现背景」(Discovery background)——bug 如何被发现、修复方式是什么,见 `internal/tier/regression_test.go` 与 `internal/api/regression_test.go`。
+回归测试约定:每个防御性/回归测试的 doc comment 都标注「发现背景」(Discovery background)——bug 如何被发现、修复方式是什么,见 `internal/tier/regression_test.go` 与 `internal/api/regression_test.go`。2026-08 全量审查的发现与修复清单见 **[REVIEW.md](REVIEW.md)**。
 
 CI(`.github/workflows/ci.yml`)在每个 push/PR 上跑 gofmt 校验、vet、`-race` 测试和构建;打 `v*` 标签触发 Release 工作流,产出 linux(amd64/arm64)、windows(amd64)、darwin(arm64) 的 s3-proxy 与 s3-store 二进制。
 
 ## 已知限制
 
 - 索引丢失重建后名字层不可恢复(池内字节保留、标记 refs=-1 不会被误删,但桶/key 名无法还原)——**建议定期备份 `state_dir`** 中的 `tier.db`
+- 池内孤儿字节:`to.Put` 迁移/提升中断的残片分两类——**已落盘的 `<id>`**(无后缀,可能是活资源,只有索引能裁决)只能靠 `Rebuild` 重建时回收;`.tmp` 形态的残片(`tmp/` 下 32/64 位 hex 命名含 `.tmp`/`.meta.json` 后缀,以及本地池根目录级 `<id>.tmp`)由所有池(热+冷)的 24h 清扫兜底,按 mtime/LastModified 自动删除。清扫只匹配上述暂存形状:普通桶里对象名以 `.tmp` 结尾(如 `photos/raw.tmp`)不会被误删
+- 独立部署的 s3-store 不跑清扫:中断 PUT 留下的 `bucket/key.tmp` 与真实对象名 `.tmp` 结尾的用户对象无法区分,为不误删后者,前者需人工清理
+- 池内桶名 `tmp` 被内部暂存占用:名字形如 32/64 位小写 hex(或带 `.tmp`/`.meta.json` 后缀)的旧对象会被 24h 清扫当作暂存残留删除,请勿在 `tmp` 桶存放此类命名对象(本地与 S3 池同样适用)
 - 无对象版本(覆盖即释放旧内容,最后一次引用消失即删除)

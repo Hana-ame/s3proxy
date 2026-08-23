@@ -515,7 +515,7 @@ func TestReviewVhostResolvesWithPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Close() })
-	srv, err := New(tr, testCreds(), "us-east-1", "s3.example.com", t.TempDir())
+	srv, err := New(tr, testCreds(), "us-east-1", "s3.example.com", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,6 +700,67 @@ func TestReviewMissingBucketNoSuchBucket(t *testing.T) {
 	}
 	if err := srv.tier.HeadBucket(context.Background(), "nobkt"); err == nil {
 		t.Fatal("bucket was lazily created by the API layer")
+	}
+}
+
+// TestReviewSubresourceParamsNeverMutate — S3 sub-resource query params
+// (tagging/acl/versioning/policy/...) must be answered NotImplemented on
+// EVERY verb, never fall through to the mutating operation. The old code
+// gated only the bucket GET path; everywhere else the query was ignored:
+//
+//   - DELETE /bucket?tagging deleted the WHOLE bucket — S3 clients use it
+//     to remove a tag set, and an empty bucket vanished silently
+//   - DELETE /bucket/key?tagging deleted the object itself
+//   - PUT /bucket?versioning created a bucket (or 409 on an existing one)
+//   - PUT /bucket/key?acl replaced the object bytes with the ACL XML
+//
+// Discovery background: 2026-08 review — audited serveBucket/serveObject
+// after the GET-only gate was noticed; every other verb reached the
+// underlying operation with the query untouched.
+func TestReviewSubresourceParamsNeverMutate(t *testing.T) {
+	ts, _, _ := newTestServer(t, "hot", "cold", tier.Config{Hot: "hot", Cold: []string{"cold"}})
+	if resp := doSigned(t, "PUT", ts.URL+"/bkt", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create bucket: %d", resp.StatusCode)
+	}
+	if resp := doSigned(t, "PUT", ts.URL+"/bkt/k", []byte("keep-me"), nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("initial put: %d", resp.StatusCode)
+	}
+
+	// DELETE /bucket?tagging must not delete the bucket.
+	if resp := doSigned(t, "DELETE", ts.URL+"/bkt?tagging", nil, nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("bucket DELETE ?tagging: %d, want 501", resp.StatusCode)
+	}
+	if resp := doSigned(t, "HEAD", ts.URL+"/bkt", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("bucket deleted by DELETE ?tagging: %d", resp.StatusCode)
+	}
+
+	// DELETE /bucket/key?tagging must not delete the object.
+	if resp := doSigned(t, "DELETE", ts.URL+"/bkt/k?tagging", nil, nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("object DELETE ?tagging: %d, want 501", resp.StatusCode)
+	}
+	if resp := doSigned(t, "GET", ts.URL+"/bkt/k", nil, nil); resp.StatusCode != http.StatusOK || readAll(t, resp) != "keep-me" {
+		t.Fatalf("object deleted by DELETE ?tagging: %d", resp.StatusCode)
+	}
+
+	// PUT /bucket?versioning must not create a bucket.
+	if resp := doSigned(t, "PUT", ts.URL+"/ghost?versioning", nil, nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("bucket PUT ?versioning: %d, want 501", resp.StatusCode)
+	}
+	if resp := doSigned(t, "HEAD", ts.URL+"/ghost", nil, nil); resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("bucket created by PUT ?versioning: %d", resp.StatusCode)
+	}
+
+	// PUT /bucket/key?acl must not replace the object bytes.
+	if resp := doSigned(t, "PUT", ts.URL+"/bkt/k?acl", []byte("<ACL/>"), nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("object PUT ?acl: %d, want 501", resp.StatusCode)
+	}
+	if resp := doSigned(t, "GET", ts.URL+"/bkt/k", nil, nil); resp.StatusCode != http.StatusOK || readAll(t, resp) != "keep-me" {
+		t.Fatalf("object replaced by PUT ?acl: %d", resp.StatusCode)
+	}
+
+	// The GET gate still answers NotImplemented (guards the gate itself).
+	if resp := doSigned(t, "GET", ts.URL+"/bkt?acl", nil, nil); resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("bucket GET ?acl: %d, want 501", resp.StatusCode)
 	}
 }
 

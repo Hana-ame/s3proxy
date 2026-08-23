@@ -29,8 +29,14 @@ const (
 type memS3 struct {
 	mu   sync.Mutex
 	data map[string][]byte
+	// mod tracks per-key LastModified (set at Put) so the staging sweep
+	// can be tested against age; the List response echoes it like real S3.
+	mod  map[string]time.Time
 	ubs  map[string]bool
 	reqs []string // request log for assertions
+	// lastCreateBody captures the CreateBucket request body (the
+	// LocationConstraint payload) for assertions.
+	lastCreateBody string
 }
 
 func (m *memS3) handler(w http.ResponseWriter, r *http.Request) {
@@ -44,11 +50,15 @@ func (m *memS3) handler(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
 		if rest == "" {
+			m.mu.Lock()
 			m.ubs[b] = true
+			m.lastCreateBody = string(body)
+			m.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		m.data[b+"/"+rest] = body
+		m.mod[b+"/"+rest] = time.Now()
 		w.Header().Set("ETag", `"`+fmt.Sprintf("%x", body)+`"`)
 		w.WriteHeader(http.StatusOK)
 	case http.MethodGet:
@@ -74,7 +84,11 @@ func (m *memS3) handler(w http.ResponseWriter, r *http.Request) {
 			for _, objKey := range keys {
 				// Recompute the full key for the size lookup; the
 				// response echoes the bare object key like real S3.
-				sb.WriteString(fmt.Sprintf("<Contents><Key>%s</Key><Size>%d</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>", objKey, len(m.data[b+"/"+objKey])))
+				mod := m.mod[b+"/"+objKey]
+				if mod.IsZero() {
+					mod = time.Now().UTC()
+				}
+				sb.WriteString(fmt.Sprintf("<Contents><Key>%s</Key><Size>%d</Size><LastModified>%s</LastModified></Contents>", objKey, len(m.data[b+"/"+objKey]), mod.Format(time.RFC3339)))
 			}
 			sb.WriteString("<IsTruncated>false</IsTruncated></ListBucketResult>")
 			io.WriteString(w, sb.String())
@@ -134,7 +148,7 @@ func (m *memS3) handler(w http.ResponseWriter, r *http.Request) {
 
 func newTestStore(t *testing.T, cfg Config) (*Store, *memS3, *httptest.Server) {
 	t.Helper()
-	backend := &memS3{data: map[string][]byte{}, ubs: map[string]bool{}}
+	backend := &memS3{data: map[string][]byte{}, mod: map[string]time.Time{}, ubs: map[string]bool{}}
 	ts := httptest.NewServer(http.HandlerFunc(backend.handler))
 	t.Cleanup(ts.Close)
 	cfg.Endpoint = ts.URL
@@ -226,6 +240,87 @@ func TestS3PrefixModeLists(t *testing.T) {
 		if !strings.HasPrefix(k, "archive/") {
 			t.Fatalf("key %q escaped prefix-mode bucket", k)
 		}
+	}
+}
+
+func TestS3EnsureBucketLocationConstraint(t *testing.T) {
+	// EnsureBucket must send LocationConstraint only for regions that
+	// require it (anything but "" / "auto"): R2 answers
+	// InvalidLocationConstraint to an unrecognized constraint, so a
+	// region="auto" cold pool could never create its bucket — the tier
+	// would then silently treat it as an empty pool on every Rebuild.
+	// Discovery background: 2026-08 review — the constraint was sent
+	// unconditionally with cfg.Region.
+	for _, tc := range []struct {
+		region   string
+		wantBody bool // whether the CreateBucket body carries LocationConstraint
+	}{
+		{"us-east-1", true},
+		{"auto", false},
+	} {
+		st, backend, _ := newTestStore(t, Config{Region: tc.region, Bucket: "archive"})
+		if err := st.EnsureBucket(context.Background(), "mybkt"); err != nil {
+			t.Fatalf("region %q: %v", tc.region, err)
+		}
+		backend.mu.Lock()
+		body := backend.lastCreateBody
+		backend.mu.Unlock()
+		if got := strings.Contains(body, "LocationConstraint"); got != tc.wantBody {
+			t.Fatalf("region %q: LocationConstraint in body = %v, want %v (body %q)", tc.region, got, tc.wantBody, body)
+		}
+	}
+}
+
+// TestS3RemoveStaleTemps — the tier streams content-hash writes to
+// "tmp/<nonce>" (nonce = 32 hex chars) and only renames the key out to the
+// content id (or deletes it on a dedup hit) once the sha256 is known; an
+// interruption between those steps leaves the key on the remote forever.
+// The local pool has swept its disk since the first review round, but the
+// interface assertion in tier.Run matched only local.Store — an S3 hot
+// pool (R2/MinIO) leaked every interrupted upload's staging key, with no
+// automatic cleanup. The sweep must delete only STALE staging shapes under
+// "tmp/", keep fresh ones, and never touch a real user bucket named "tmp"
+// (prefix mode maps it to the same "tmp/" prefix).
+//
+// Discovery background: 2026-08 review — the S3 leak was documented as a
+// known limitation ("热池为 S3 时 tmp/ 暂存残片同样无自动清理") and closed
+// by adding the s3store sweep sharing the store.IsTierTmpName shape gate.
+func TestS3RemoveStaleTemps(t *testing.T) {
+	st, backend, _ := newTestStore(t, Config{Region: "auto", Bucket: "archive"})
+	ctx := context.Background()
+	if err := st.EnsureBucket(ctx, "data"); err != nil {
+		t.Fatal(err)
+	}
+	nonce := strings.Repeat("a", 32)
+	stale := store.TmpPrefix + nonce
+	fresh := store.TmpPrefix + strings.Repeat("b", 32)
+	if _, err := st.Put(ctx, stale, strings.NewReader("staging"), 7, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Put(ctx, fresh, strings.NewReader("staging2"), 8, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A user object in a bucket literally named "tmp" (key "tmp/real-object")
+	// must survive the sweep even when old.
+	if _, err := st.Put(ctx, "tmp/real-object", strings.NewReader("user data"), 9, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	backend.mod["archive/"+stale] = time.Now().Add(-48 * time.Hour)
+	backend.mod["archive/tmp/real-object"] = time.Now().Add(-48 * time.Hour)
+	backend.mu.Unlock()
+
+	if err := st.RemoveStaleTemps(24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Head(ctx, stale); err != store.ErrNotFound {
+		t.Fatalf("stale staging survived: %v", err)
+	}
+	if _, err := st.Head(ctx, fresh); err != nil {
+		t.Fatalf("fresh staging deleted: %v", err)
+	}
+	if _, err := st.Head(ctx, "tmp/real-object"); err != nil {
+		t.Fatalf("user object in bucket \"tmp\" swept: %v", err)
 	}
 }
 

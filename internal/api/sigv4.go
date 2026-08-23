@@ -45,6 +45,29 @@ func verifySigV4(r *http.Request, creds map[string]string, now time.Time) (strin
 	return "", false
 }
 
+// claimedAK extracts the access key id a client claims in its Credential
+// element (Authorization header or presigned query), regardless of whether
+// the signature later verifies. verifySigV4 deliberately returns "" on every
+// failure path, but for auth-failure logging the *claimed* identity is the
+// interesting part: it separates unknown-key probes from bad signatures made
+// with a real key id. Best-effort only — returns "" when nothing parsable.
+func claimedAK(r *http.Request) string {
+	cred := r.URL.Query().Get("X-Amz-Credential")
+	if cred == "" {
+		auth := r.Header.Get("Authorization")
+		for _, kv := range strings.Split(strings.TrimPrefix(auth, awsAlgorithm+" "), ",") {
+			if k, v, ok := strings.Cut(kv, "="); ok && strings.TrimSpace(k) == "Credential" {
+				cred = strings.TrimSpace(v)
+				break
+			}
+		}
+	}
+	if credParts := strings.SplitN(cred, "/", 2); len(credParts) == 2 {
+		return credParts[0]
+	}
+	return ""
+}
+
 func verifyHeaderSig(r *http.Request, auth string, creds map[string]string, now time.Time) (string, bool) {
 	parts := strings.SplitN(auth, " ", 2)
 	if len(parts) != 2 || parts[0] != awsAlgorithm {

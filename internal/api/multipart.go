@@ -10,7 +10,6 @@ package api
 // (IsTruncated=false) — real clients tolerate it.
 
 import (
-	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/base64"
@@ -330,6 +329,22 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 		}
 		body = srcBody
 		defer srcBody.Close()
+	} else if awsChunkedRequest(r) {
+		// Part uploads from modern SDKs use the same STREAMING-* checksum
+		// framing as plain PUTs; decode so the staged part bytes are the
+		// real payload (the composite etag hashes decoded bytes too).
+		expected := decodedLenOr(r, -1)
+		if cerr := s.checkUploadSize(expected); cerr != nil {
+			writeError(w, r, cerr, requestID)
+			return
+		}
+		body = s.limitReader(newAWSChunkedReader(r.Body, expected))
+	} else {
+		if cerr := s.checkUploadSize(r.ContentLength); cerr != nil {
+			writeError(w, r, cerr, requestID)
+			return
+		}
+		body = s.limitReader(r.Body)
 	}
 
 	h := md5.New()
@@ -350,6 +365,16 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 	cerr := f.Close()
 	if err != nil {
 		os.Remove(tmp)
+		var cm *checksumMismatch
+		if errors.As(err, &cm) {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The " + strings.ToUpper(cm.algo) + " you specified did not match what we received."}, requestID)
+			return
+		}
+		var st errStreamTooLarge
+		if errors.As(err, &st) {
+			writeError(w, r, s.errTooLarge(), requestID)
+			return
+		}
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
@@ -659,6 +684,15 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPart", message: "One or more of the specified parts could not be found."}, requestID)
 		return
 	}
+	// Assembled-size gate: each part passed the cap individually, but N
+	// legal parts can sum to an object that can never migrate to cold
+	// pools over size-capped links. Reject at complete, before any bytes
+	// stream into the tier (the staged parts are cleaned up with the
+	// upload dir below / by the 24h sweep).
+	if cerr := s.checkUploadSize(sum); cerr != nil {
+		writeError(w, r, cerr, requestID)
+		return
+	}
 	composite := hex.EncodeToString(h.Sum(nil)) + "-" + strconv.Itoa(len(ordered))
 	if m.ContentType == "" {
 		m.ContentType = "application/octet-stream"
@@ -708,7 +742,7 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 
 // abort removes the staged state of an upload, idempotently. A missing
 // upload is an error (NoSuchUpload) so the api layer can report it.
-func (u *uploadStore) abort(ctx context.Context, uploadID string) error {
+func (u *uploadStore) abort(uploadID string) error {
 	unlock := u.lock(uploadID)
 	defer unlock()
 	if _, err := u.load(uploadID); err != nil {

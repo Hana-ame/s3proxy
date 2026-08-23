@@ -64,6 +64,11 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 			s.handleUploadPart(w, r, requestID, bucket, key, q)
 		case r.Header.Get("x-amz-copy-source") != "":
 			s.handleCopyObject(w, r, requestID, bucket, key)
+		case hasUnimplementedSubresource(q):
+			// PUT /key?acl etc. must not reach the plain PUT path, which
+			// would REPLACE the object bytes with the sub-resource XML.
+			subresourceNotImplemented(w, r, requestID)
+			return
 		default:
 			s.handlePutObject(w, r, requestID, bucket, key)
 		}
@@ -71,7 +76,7 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 		if q.Has("uploadId") {
 			// AbortMultipartUpload. A second abort of the same upload must
 			// yield NoSuchUpload (404), not a silent 204.
-			if err := s.uploads.abort(r.Context(), q.Get("uploadId")); err != nil {
+			if err := s.uploads.abort(q.Get("uploadId")); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					writeError(w, r, &s3Err{status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified multipart upload does not exist."}, requestID)
 					return
@@ -80,6 +85,12 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if hasUnimplementedSubresource(q) {
+			// DELETE /key?tagging etc. must not delete the object — S3
+			// clients use these to remove sub-resources, not the object.
+			subresourceNotImplemented(w, r, requestID)
 			return
 		}
 		if err := s.tier.DeleteObject(r.Context(), bucket, key); err != nil {
@@ -196,7 +207,7 @@ func etagMatches(list, etag string) bool {
 }
 
 // writeObjectHeaders emits the common metadata headers for GET/HEAD.
-func writeObjectHeaders(w http.ResponseWriter, e *tier.Entry, size int64) {
+func writeObjectHeaders(w http.ResponseWriter, e *tier.Entry) {
 	h := w.Header()
 	if e.ETag != "" {
 		h.Set("ETag", e.ETag)
@@ -218,7 +229,6 @@ func writeObjectHeaders(w http.ResponseWriter, e *tier.Entry, size int64) {
 		h.Set("x-amz-storage-class", sc)
 	}
 	h.Set("Accept-Ranges", "bytes")
-	_ = size
 }
 
 func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string) {
@@ -233,7 +243,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 	}
 	if cerr := checkConditional(r, &e); cerr != nil {
 		if cerr.code == "NotModified" {
-			writeObjectHeaders(w, &e, e.Size)
+			writeObjectHeaders(w, &e)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
@@ -264,7 +274,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 	}
 	defer res.Body.Close()
 
-	writeObjectHeaders(w, &e, e.Size)
+	writeObjectHeaders(w, &e)
 	span := res.Span
 	status := http.StatusOK
 	if isRange && span.Start >= 0 && span.Start < e.Size {
@@ -299,16 +309,77 @@ func (s *Server) handleHeadObject(w http.ResponseWriter, r *http.Request, reques
 	}
 	if cerr := checkConditional(r, &e); cerr != nil {
 		if cerr.code == "NotModified" {
-			writeObjectHeaders(w, &e, e.Size)
+			writeObjectHeaders(w, &e)
 			w.WriteHeader(http.StatusNotModified)
 			return
 		}
 		writeError(w, r, cerr, requestID)
 		return
 	}
-	writeObjectHeaders(w, &e, e.Size)
+	writeObjectHeaders(w, &e)
 	w.Header().Set("Content-Length", strconv.FormatInt(e.Size, 10))
 	w.WriteHeader(http.StatusOK)
+}
+
+// checkUploadSize rejects known-oversize uploads before any byte is read.
+// Returns nil when no cap is configured.
+func (s *Server) checkUploadSize(declared int64) *s3Err {
+	if s.maxObjectBytes > 0 && declared > s.maxObjectBytes {
+		return s.errTooLarge()
+	}
+	return nil
+}
+
+// errStreamTooLarge signals the size cap was exceeded mid-stream.
+type errStreamTooLarge struct{}
+
+func (errStreamTooLarge) Error() string { return "upload exceeds maximum allowed object size" }
+
+// limitErrReader enforces the cap on streams whose length is unknown up
+// front (chunked TE / aws-chunked without a decoded-length header): after
+// `max` payload bytes it probes the underlying stream — another byte means
+// oversize (typed error), clean EOF means an exactly-at-cap upload passes.
+// A plain io.LimitReader would be WRONG here twice over: truncation stores
+// a corrupt object, and hard-failing at `max` would reject legal
+// exactly-at-cap uploads because EOF-driven consumers always ask for one
+// more read past the end.
+type limitErrReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (s *Server) limitReader(r io.Reader) io.Reader {
+	if s.maxObjectBytes <= 0 {
+		return r
+	}
+	return &limitErrReader{r: r, left: s.maxObjectBytes}
+}
+
+func (l *limitErrReader) Read(p []byte) (int, error) {
+	if l.left <= 0 {
+		// Allowance used up: one probing read decides between a legal
+		// exact fit (underlying EOF) and an oversize stream.
+		for {
+			var probe [1]byte
+			n, err := l.r.Read(probe[:])
+			if n > 0 {
+				return 0, errStreamTooLarge{}
+			}
+			if err == io.EOF {
+				return 0, io.EOF
+			}
+			if err != nil {
+				return 0, err
+			}
+			// n == 0, err == nil: underlying made no progress; retry.
+		}
+	}
+	if int64(len(p)) > l.left {
+		p = p[:l.left]
+	}
+	n, err := l.r.Read(p)
+	l.left -= int64(n)
+	return n, err
 }
 
 // handlePutObject ingests a plain object write. Content-MD5 is verified by
@@ -329,7 +400,34 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 		md5Hex = hex.EncodeToString(sum)
 	}
 
-	e, err := s.tier.PutObject(r.Context(), bucket, key, r.Body, r.ContentLength, tier.PutOpts{
+	// aws-chunked (STREAMING-* checksum) uploads carry the object inside a
+	// framing layer; decode it before storage. The tier is given size=-1
+	// even when x-amz-decoded-content-length is known: a known size makes
+	// pools ingest via io.CopyN, which DISCARDS the error of the Read that
+	// completes the count — silently swallowing a trailing checksum
+	// verdict (see chunked.go). Unknown length forces EOF-driven io.Copy,
+	// so the trailer verification error always propagates.
+	body := io.Reader(r.Body)
+	size := r.ContentLength
+	if awsChunkedRequest(r) {
+		expected := decodedLenOr(r, -1)
+		if cerr := s.checkUploadSize(expected); cerr != nil {
+			writeError(w, r, cerr, requestID)
+			return
+		}
+		// The limit reader sits OUTSIDE the decoder so it counts decoded
+		// payload bytes, not framing overhead.
+		body = s.limitReader(newAWSChunkedReader(r.Body, expected))
+		size = -1
+	} else {
+		if cerr := s.checkUploadSize(r.ContentLength); cerr != nil {
+			writeError(w, r, cerr, requestID)
+			return
+		}
+		body = s.limitReader(r.Body)
+	}
+
+	e, err := s.tier.PutObject(r.Context(), bucket, key, body, size, tier.PutOpts{
 		ContentType:  contentTypeOf(r),
 		MD5Hex:       md5Hex,
 		Metadata:     userMetadata(r),
@@ -338,6 +436,16 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 	if err != nil {
 		if errors.Is(err, tier.ErrBadDigest) {
 			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 you specified did not match what we received."}, requestID)
+			return
+		}
+		var cm *checksumMismatch
+		if errors.As(err, &cm) {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The " + strings.ToUpper(cm.algo) + " you specified did not match what we received."}, requestID)
+			return
+		}
+		var st errStreamTooLarge
+		if errors.As(err, &st) {
+			writeError(w, r, s.errTooLarge(), requestID)
 			return
 		}
 		writeError(w, r, fmtErr("%v", err), requestID)
@@ -400,11 +508,9 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, reques
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid copy source."}, requestID)
 		return
 	}
-	if srcBucket == bucket && srcKey == key {
-		// S3 replaces the object with itself; rclone's copy of an object
-		// onto itself hits this path. The mapping insert below is
-		// idempotent in refcount terms: same content id, no double count.
-	}
+	// Self-copy (srcBucket/srcKey == dst) is a no-op mapping insert: same
+	// content id, no double refcount (see tier.CopyObject; rclone's copy
+	// of an object onto itself hits this path).
 	// A missing source BUCKET is NoSuchBucket, not NoSuchKey (the tier
 	// would report the latter for an absent source row). Discovery
 	// background: 2026-08 review.

@@ -29,10 +29,15 @@ import (
 	"s3proxy/internal/store"
 )
 
-const metaSuffix = ".meta.json"
-const tmpSuffix = ".tmp"
-
-// Store stores objects under root.
+// Staging suffixes / namespace are shared with the s3store sweep; see
+// store.TmpPrefix / store.IsTierTmpName. Finalized-but-unconsumed entries
+// under "tmp/" are reclaimed by RemoveStaleTemps.
+//
+// NOTE: the shared staging convention makes the bucket name "tmp"
+// effectively RESERVED on local pools — a real user bucket "tmp" whose
+// object happens to be named like staging (see store.IsTierTmpName) can be
+// swept by age. The tier convention chooses this tradeoff; documented in
+// README "已知限制".
 type Store struct {
 	name string
 	root string
@@ -78,7 +83,7 @@ type sidecar struct {
 
 func (s *Store) loadSidecar(objPath string) (sidecar, error) {
 	var m sidecar
-	data, err := os.ReadFile(objPath + metaSuffix)
+	data, err := os.ReadFile(objPath + store.MetaSuffix)
 	if err != nil {
 		// A missing sidecar is tolerated on rebuild: the file itself is
 		// the source of truth for size, and zero metadata is fine for a
@@ -102,11 +107,11 @@ func (s *Store) saveSidecar(objPath string, m sidecar) error {
 	}
 	// Write to a temp file then rename so readers never observe a torn
 	// sidecar (same pattern as the object bytes themselves).
-	tmp := objPath + metaSuffix + tmpSuffix
+	tmp := objPath + store.MetaSuffix + store.TmpSuffix
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, objPath+metaSuffix)
+	return os.Rename(tmp, objPath+store.MetaSuffix)
 }
 
 // fileMD5 returns the hex MD5 of a file's bytes; the local plugin's ETag
@@ -137,7 +142,7 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, co
 	// Write to <key>.tmp then rename: an interrupted PUT never leaves a
 	// half-written object visible under its final name, and concurrent
 	// readers keep seeing either the old or the new object, never a mix.
-	tmp := objPath + tmpSuffix
+	tmp := objPath + store.TmpSuffix
 	f, err := os.Create(tmp)
 	if err != nil {
 		return store.ObjectInfo{}, err
@@ -315,8 +320,8 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	// Best-effort sidecar cleanup; missing sidecar is fine.
-	os.Remove(objPath + metaSuffix)
-	os.Remove(objPath + tmpSuffix)
+	os.Remove(objPath + store.MetaSuffix)
+	os.Remove(objPath + store.TmpSuffix)
 	return nil
 }
 
@@ -345,7 +350,7 @@ func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, m
 			return nil
 		}
 		key := filepath.ToSlash(rel)
-		if strings.HasSuffix(key, metaSuffix) || strings.HasSuffix(key, tmpSuffix) {
+		if strings.HasSuffix(key, store.MetaSuffix) || strings.HasSuffix(key, store.TmpSuffix) {
 			return nil
 		}
 		if !strings.HasPrefix(key, keyPrefix) {
@@ -411,17 +416,57 @@ func (s *Store) Buckets(ctx context.Context) ([]string, error) {
 	return out, nil
 }
 
-// RemoveStaleTemps deletes leftover ".tmp" write files older than age.
-// Discovery background: an interrupted PUT (process kill mid-write, disk
-// full) leaves <key>.tmp behind forever; found while auditing disk usage of
-// an old deployment. The tier loop calls this periodically.
+// RemoveStaleTemps deletes leftover write staging files older than age.
+// Only tier-created staging shapes are matched (see store.IsTierTmpName):
+//   - "tmp/<hex>" — the tier streams content-hash writes here (nonce = 32
+//     hex chars, tier.newTmpKey; the local pool stages the bytes as
+//     "tmp/<nonce>.tmp" while writing), then either renames that into the
+//     content id (new content), deletes it (dedup hit / bad digest) — or
+//     crashes / fails between the two. A "tmp/<nonce>" left behind has no
+//     ".tmp" suffix, so the old suffix-only sweep missed it forever
+//     (2026-08 review). The .tmp/.meta.json staging suffixes are optional.
+//   - "<64hex>.tmp" at the pool ROOT — an interrupted promote transfer
+//     writing to the hot pool (content ids live at the root, see
+//     tier.transfer; the local pool has no "data/" prefix). The root branch
+//     additionally requires the ".tmp" suffix: a finalized "<id>" at the
+//     root is a LIVE resource, and its file mtime is the migration time, so
+//     an old object would look "stale" and get swept (data loss).
+//
+// User objects always live under "bucket/key" (a slash), so an object whose
+// key merely ends in ".tmp" — e.g. "photos/raw.tmp" in any bucket — is
+// never matched. This is deliberately STRICTER than the old store-wide
+// ".tmp" suffix sweep, which deleted such objects after 24h of no writes
+// (the S3 backend never had that hazard). The cost: an interrupted direct
+// pool Put (standalone s3-store HTTP API, which never runs a sweep anyway)
+// leaves "<key>.tmp" behind forever — same class as the finalized orphans
+// the README documents as Rebuild-reclaimed.
+//
+// "tmp" is a legal bucket name: a user bucket "tmp" whose object happens to
+// be named like staging can still be swept by age (documented tier
+// convention, see store.TmpPrefix). The shape gate is shared with the
+// s3store sweep so both backends reclaim the same leftovers.
 func (s *Store) RemoveStaleTemps(age time.Duration) error {
 	cutoff := time.Now().Add(-age)
 	return filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if !strings.HasSuffix(path, tmpSuffix) {
+		rel, err := filepath.Rel(s.root, path)
+		if err != nil {
+			return nil
+		}
+		// filepath.Rel is OS-separated ("\" on Windows); normalize to the
+		// forward-slash staging convention before the prefix match, or
+		// the sweep silently never fires on Windows builds.
+		rel = filepath.ToSlash(rel)
+		var isStaging bool
+		switch {
+		case strings.HasPrefix(rel, store.TmpPrefix):
+			isStaging = store.IsTierTmpName(strings.TrimPrefix(rel, store.TmpPrefix))
+		case !strings.Contains(rel, "/") && strings.HasSuffix(rel, store.TmpSuffix):
+			isStaging = store.IsTierTmpName(strings.TrimSuffix(rel, store.TmpSuffix))
+		}
+		if !isStaging {
 			return nil
 		}
 		info, err := d.Info()
@@ -451,12 +496,12 @@ func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 	}
 	// Move the sidecar along. If it is missing (tmp write did not finish
 	// sidecar yet) ignore; the target keeps whatever metadata it had.
-	if _, err := os.Stat(from + metaSuffix); err == nil {
-		os.Rename(from+metaSuffix, to+metaSuffix)
+	if _, err := os.Stat(from + store.MetaSuffix); err == nil {
+		os.Rename(from+store.MetaSuffix, to+store.MetaSuffix)
 	} else {
 		// Overwrite case: drop the old sidecar, the new bytes' metadata
 		// will be written by the caller's Put path on demand.
-		os.Remove(to + metaSuffix)
+		os.Remove(to + store.MetaSuffix)
 	}
 	return nil
 }

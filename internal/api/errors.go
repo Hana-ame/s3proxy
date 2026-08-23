@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 )
 
@@ -43,6 +44,17 @@ type errorXML struct {
 
 // writeError renders an S3 error response.
 func writeError(w http.ResponseWriter, r *http.Request, e *s3Err, requestID string) {
+	// Only 5xx is logged here: it means this server broke (storage or
+	// index faults), so each occurrence deserves a line with the S3 code
+	// and internal message — which the client-visible body also carries,
+	// but requests may be retried/logged elsewhere and the server log
+	// must stand alone. Ordinary 4xx semantics (NoSuchKey, 403 …) stay
+	// silent here; the per-request access log already records their
+	// status, and auth rejections get a dedicated line.
+	if e.status >= 500 {
+		log.Printf("api: error %d %s %s: %s: %s rid=%s",
+			e.status, r.Method, r.URL.RequestURI(), e.code, e.message, requestID)
+	}
 	res := errorXML{
 		Code:      e.code,
 		Message:   xmlEscape(e.message),

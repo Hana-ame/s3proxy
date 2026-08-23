@@ -5,6 +5,7 @@ package local
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -104,15 +105,22 @@ func TestPutGetDeleteRoundTrip(t *testing.T) {
 	}
 }
 
-// TestRemoveStaleTempsStagingFiles — interrupted writes leave ".tmp"
-// staging files; the sweep must delete only those older than the age, keep
+// TestRemoveStaleTempsStagingFiles — interrupted writes leave staging
+// files; the sweep must delete only those older than the age, keep
 // in-flight ones (fresh mtime) and never touch real objects or sidecars.
+// The staging shapes live under "tmp/" (the tier's content-hash namespace,
+// see store.IsTierTmpName): an in-flight write is "tmp/<nonce>.tmp". A real
+// object whose key merely ends in ".tmp" (e.g. "b/raw.tmp", any bucket)
+// must survive even when untouched for longer than the age.
 //
-// Discovery background: 2026-08 review — the sweeps existed (tier.Run and
-// the standalone s3-store both call RemoveStaleTemps) but had no test
-// locking the age semantics; an earlier version deleted any ".tmp" file
-// regardless of age, killing the staging file of uploads slower than one
-// sweep period (see the tmpCleanupAge comments in tier.go and main.go).
+// Discovery background: 2026-08 review — the sweeps existed (tier.Run calls
+// RemoveStaleTemps) but had no test locking the age semantics; an earlier
+// version deleted any ".tmp" file regardless of age, killing the staging
+// file of uploads slower than one sweep period (see the tmpCleanupAge
+// comments in tier.go and main.go). A later review found the store-wide
+// ".tmp" suffix match could sweep a real user object named "foo.tmp" in any
+// bucket on local pools (S3 pools never had the hazard); the match is now
+// restricted to the tier staging shapes.
 func TestRemoveStaleTempsStagingFiles(t *testing.T) {
 	s, err := New("local", t.TempDir())
 	if err != nil {
@@ -122,14 +130,20 @@ func TestRemoveStaleTempsStagingFiles(t *testing.T) {
 	if _, err := s.Put(ctx, "b/k", strings.NewReader("data"), 4, "", store.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.EnsureBucket(ctx, "b2"); err != nil {
+	// A real object named "*.tmp" in a regular bucket: the narrowed sweep
+	// must never match it, no matter how old it is.
+	if _, err := s.Put(ctx, "b/raw.tmp", strings.NewReader("user data"), 9, "", store.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
 	root := s.root
-	stale := root + "/b2/k.tmp"
-	fresh := root + "/b2/k2.tmp"
+	nonce := strings.Repeat("a", 32) // tier.newTmpKey: 16 random bytes -> 32 hex
+	stale := root + "/tmp/" + nonce + store.TmpSuffix
+	fresh := root + "/tmp/" + strings.Repeat("b", 32) + store.TmpSuffix
 	for _, p := range []string{stale, fresh} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(p, []byte("partial"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -155,5 +169,127 @@ func TestRemoveStaleTempsStagingFiles(t *testing.T) {
 	}
 	if _, err := s.Head(ctx, "b/k"); err != nil {
 		t.Fatalf("sidecar damaged: %v", err)
+	}
+	if _, err := s.Head(ctx, "b/raw.tmp"); err != nil {
+		t.Fatalf("user object named \"*.tmp\" swept: %v", err)
+	}
+}
+
+// TestRemoveStaleTempsPromoteLeftover — a promote transfer writes content
+// ids at the pool ROOT (bare key = id, see tier.transfer); an interrupted
+// write leaves "<id>.tmp" there. The sweep must reclaim it by age, but must
+// never touch the FINALIZED "<id>" itself (a live resource — its file mtime
+// is the migration time, so an old object legitimately looks "stale"), nor
+// a non-hex ".tmp" file that happens to sit at the root.
+//
+// Discovery background: 2026-08 review — when the sweep was narrowed from
+// "any *.tmp store-wide" to the tier staging shapes, the root-level
+// "<id>.tmp" promote leftover needed an explicit branch: it is neither
+// under "tmp/" nor a user object, and content ids live at the root (the
+// local pool has no "data/" prefix). Matching it via the shared shape gate
+// requires the ".tmp" suffix so a finalized "<id>" is never swept.
+func TestRemoveStaleTempsPromoteLeftover(t *testing.T) {
+	s, err := New("local", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	id := strings.Repeat("c", 64)
+	// The live resource: transferred bytes finalized at the root. Its file
+	// mtime is the migration time, so it MUST survive even when "old".
+	if _, err := s.Put(ctx, id, strings.NewReader("content"), 7, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	root := s.root
+	leftover := root + "/" + id + store.TmpSuffix
+	rootTmp := root + "/notes.tmp" // non-hex root file: not a staging shape
+	for _, p := range []string{leftover, rootTmp} {
+		if err := os.WriteFile(p, []byte("partial"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, p := range []string{leftover, rootTmp} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.RemoveStaleTemps(24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+		t.Fatalf("root-level promote leftover survived: %v", err)
+	}
+	if _, err := os.Stat(rootTmp); err != nil {
+		t.Fatalf("non-staging root file deleted: %v", err)
+	}
+	if _, err := s.Head(ctx, id); err != nil {
+		t.Fatalf("live root-level resource swept: %v", err)
+	}
+}
+
+// TestRemoveStaleTempsFinalizedStaging — the tier streams writes to
+// "tmp/<nonce>.tmp" (nonce = 32 hex chars, tier.newTmpKey), renames them to
+// "tmp/<nonce>" (no suffix) and then either consumes them (rename to the
+// content id) or deletes them (dedup hit / bad digest). A crash or a failed
+// delete between those steps leaves "tmp/<nonce>" behind with NO ".tmp"
+// suffix — the old suffix-only sweep never saw it and the bytes sat on disk
+// forever. The sweep must reclaim stale finalized staging AND its sidecar,
+// while a fresh one (in-flight or recently finished) survives, and —
+// critically — a bucket literally named "tmp" must never have its real
+// objects swept by age.
+//
+// Discovery background: 2026-08 review — RemoveStaleTemps matched only the
+// ".tmp" suffix, missing finalized "tmp/<hex>" leftovers entirely; the first
+// fix attempt accepted only 64-hex names, but the tier's staging nonce is 32
+// hex chars, so the real leftover shape still survived the sweep.
+func TestRemoveStaleTempsFinalizedStaging(t *testing.T) {
+	s, err := New("local", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	root := s.root
+	nonce := strings.Repeat("a", 32) // tier.newTmpKey: 16 random bytes -> 32 hex
+	mk := func(p string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("staging"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staleObj := root + "/tmp/" + nonce
+	staleSidecar := root + "/tmp/" + nonce + store.MetaSuffix
+	freshObj := root + "/tmp/" + strings.Repeat("b", 32)
+	mk(staleObj)
+	mk(staleSidecar)
+	mk(freshObj)
+	old := time.Now().Add(-48 * time.Hour)
+	for _, p := range []string{staleObj, staleSidecar} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A user bucket named "tmp" with a real object: validBucket("tmp") is
+	// legal, and its objects must never match the staging shape.
+	if _, err := s.Put(ctx, "tmp/real-object", strings.NewReader("data"), 4, "", store.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.RemoveStaleTemps(24 * time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{staleObj, staleSidecar} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("stale finalized staging survived: %v", err)
+		}
+	}
+	if _, err := os.Stat(freshObj); err != nil {
+		t.Fatalf("fresh staging was deleted: %v", err)
+	}
+	if _, err := s.Head(ctx, "tmp/real-object"); err != nil {
+		t.Fatalf("bucket \"tmp\" object damaged: %v", err)
 	}
 }

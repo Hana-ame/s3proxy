@@ -6,10 +6,13 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"s3proxy/internal/store/local"
@@ -28,22 +31,17 @@ func main() {
 		log.Fatalf("cannot open store: %v", err)
 	}
 
-	// Periodic cleanup of interrupted writes (<key>.tmp), mirroring what
-	// the tier loop does when the pool is embedded. The age must be large
-	// (24h), not the sweep period: a slow multi-hour upload keeps its .tmp
-	// mtime fresh and must survive every sweep. Discovery background: the
-	// original code passed time.Minute as both period and age — any upload
-	// lasting over a minute had its staging file deleted mid-stream
-	// (2026-08 review).
-	const tmpCleanupAge = 24 * time.Hour
-	go func() {
-		for range time.Tick(time.Minute) {
-			if err := s.RemoveStaleTemps(tmpCleanupAge); err != nil {
-				log.Printf("temp cleanup: %v", err)
-			}
-		}
-	}()
-
+	// NO temp-file sweep here, deliberately: RemoveStaleTemps matches the
+	// TIER's staging shapes only ("tmp/<hex>", root-level "<id>.tmp" — see
+	// local.RemoveStaleTemps), and this standalone server never creates
+	// them: every upload lands under "<bucket>/<key>.tmp" while streaming.
+	// An interrupted PUT leaves that behind, but a completed user object
+	// whose key ends in ".tmp" is byte-for-byte indistinguishable, so any
+	// sweep that catches the leftover ALSO deletes the real object after
+	// 24h of no writes (the old store-wide ".tmp" sweep did exactly that;
+	// discovered 2026-08 review). The tier embedding this store DOES sweep
+	// (its staging is always in the reserved "tmp/" namespace); standalone
+	// leftovers need manual cleanup — documented in README "已知限制".
 	srv := &http.Server{
 		Addr:              *listen,
 		Handler:           local.NewHTTPHandler(s),
@@ -51,5 +49,28 @@ func main() {
 		IdleTimeout:       5 * time.Minute,
 	}
 	log.Printf("s3-store listening on %s, data dir %s", *listen, *data)
-	log.Fatal(srv.ListenAndServe())
+
+	// Graceful shutdown: a SIGTERM/SIGINT drains in-flight transfers
+	// instead of truncating a PUT mid-body (the pool files are
+	// temp-file + rename, so a hard kill is safe, just less polite).
+	stop := make(chan os.Signal, 2)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-stop
+		// A second signal while draining forces immediate exit: the 30s
+		// window is a courtesy, not a contract (e.g. systemd's
+		// StopTimeout is longer than ours, but an operator may not want
+		// to wait for a stuck client).
+		go func() { <-stop; os.Exit(1) }()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
+	// ErrServerClosed is the normal result of the graceful path above;
+	// anything else is a real listen/serve failure.
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }

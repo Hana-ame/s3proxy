@@ -36,7 +36,7 @@ func newTestServer(t *testing.T, hotName, coldName string, cfg tier.Config) (*ht
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Close() })
-	srv, err := New(tr, testCreds(), "us-east-1", "", t.TempDir())
+	srv, err := New(tr, testCreds(), "us-east-1", "", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestApiServesMigratedColdObject(t *testing.T) {
 	}
 	defer tr.Close()
 	tr.SetNow(clk.now)
-	srv, err := New(tr, testCreds(), "us-east-1", "", t.TempDir())
+	srv, err := New(tr, testCreds(), "us-east-1", "", t.TempDir(), 0)
 	if err != nil {
 		t.Fatal(err)
 	}

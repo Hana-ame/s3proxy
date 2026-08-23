@@ -650,8 +650,12 @@ func (t *TieredStore) delBucketLocked(bucket string) error {
 // comment), so it logs a warning and starts empty. Resources come back with
 // refs=0: they are unreferenced orphans until a future upload of the same
 // content dedups into them. Duplicates across pools resolve to the newest
-// LastModified, then to the later-listed pool (hot wins ties by listing
-// colds first).
+// LastModified; on ties the FIRST-listed pool wins — colds are listed
+// before hot, so a tie keeps the cold copy. (The comment once claimed "hot
+// wins ties"; the implementation always kept the first-seen row, and
+// keeping the cold copy is also the right call: the cold copy is the
+// canonical one after a migration, while the hot duplicate is an orphan
+// that sweepAll clears when the id eventually dies.)
 func (t *TieredStore) Rebuild() error {
 	seen := make(map[string]*resRow)
 	for _, p := range append(t.colds(), t.hot()) {
@@ -677,7 +681,7 @@ func (t *TieredStore) Rebuild() error {
 			for _, it := range pg.Entries {
 				// Stray temporary keys (interrupted content-hash writes)
 				// are never resource names.
-				if strings.HasPrefix(it.Key, tmpPrefix) {
+				if strings.HasPrefix(it.Key, store.TmpPrefix) {
 					continue
 				}
 				prev, ok := seen[it.Key]
@@ -728,15 +732,15 @@ func (t *TieredStore) Rebuild() error {
 // ---------------------------------------------------------------------------
 // object operations
 
-// tmpPrefix names in-flight content-hash writes. Bytes stream to
-// "tmp/<nonce>"; once the sha256 is known the entry is renamed to the id (or
-// deleted on a dedup hit).
-const tmpPrefix = "tmp/"
-
+// store.TmpPrefix names in-flight content-hash writes (shared with the
+// pool sweeps: every pool reclaims stale "tmp/<hex>" entries by age, and
+// Rebuild skips the namespace). Bytes stream to "tmp/<nonce>"; once the
+// sha256 is known the entry is renamed to the id (or deleted on a dedup
+// hit).
 func newTmpKey() string {
 	var b [16]byte
 	rand.Read(b[:])
-	return tmpPrefix + hex.EncodeToString(b[:])
+	return store.TmpPrefix + hex.EncodeToString(b[:])
 }
 
 // contentID returns a sha256 writer; the id is a function of the object
@@ -1663,19 +1667,40 @@ func (t *TieredStore) Close() error {
 
 // Run drives the migration loop until ctx is cancelled.
 func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
-	if local, ok := t.hot().(interface{ RemoveStaleTemps(time.Duration) error }); ok {
-		// Hot pool temp cleanup, best-effort. Discovery background: killed
-		// PUTs leave .tmp files forever; an old deployment accumulated
-		// tens of GB before anyone noticed. Stops with ctx so a graceful
-		// shutdown does not keep touching a closed pool.
-		//
-		// The age is NOT the scan interval: a .tmp is only cleared once it
-		// has been untouched for tmpCleanupAge, and an in-flight upload's
-		// .tmp keeps its mtime fresh as bytes stream in. Passing the
-		// interval (the old behavior, discovered 2026-08 review) deleted
-		// the staging file of any upload slower than one scan period
-		// (multi-GB uploads over slow links finish well beyond 1h), killing
-		// the transfer mid-body.
+	// Pool temp cleanup, best-effort, on EVERY pool that implements it
+	// (hot + colds; MemStore has no sweep). Both backends implement
+	// RemoveStaleTemps: local sweeps its disk, s3store lists+deletes the
+	// "tmp/" prefix (the shape gate store.IsTierTmpName keeps user objects
+	// in a bucket literally named "tmp" safe). On the HOT pool this
+	// reclaims interrupted upload staging ("tmp/<hex>") and promote
+	// leftovers ("<64hex>.tmp" at the local root); on COLD pools it
+	// reclaims interrupted migration leftovers of the same shapes (a
+	// process kill mid-transfer leaves "<id>.tmp" on the cold local pool,
+	// which previously accumulated forever — only Rebuild reclaimed it).
+	// Finalized "<id>" orphans are NEVER age-swept: on a live index they
+	// are referenced resources, so only the index (Rebuild) decides their
+	// fate. Discovery background: killed PUTs leave staging files forever;
+	// an old deployment accumulated tens of GB before anyone noticed.
+	// Stops with ctx so a graceful shutdown does not keep touching a
+	// closed pool.
+	//
+	// The age is NOT the scan interval: a staging key is only cleared once
+	// it has been untouched for tmpCleanupAge, and an in-flight upload's
+	// key keeps its mtime fresh as bytes stream in. Passing the interval
+	// (the old behavior, discovered 2026-08 review) deleted the staging
+	// file of any upload slower than one scan period (multi-GB uploads
+	// over slow links finish well beyond 1h), killing the transfer
+	// mid-body.
+	type tempCleaner interface{ RemoveStaleTemps(time.Duration) error }
+	var names []string
+	var sweepers []tempCleaner
+	for _, p := range append(t.colds(), t.hot()) {
+		if c, ok := p.(tempCleaner); ok {
+			names = append(names, p.Name())
+			sweepers = append(sweepers, c)
+		}
+	}
+	if len(sweepers) > 0 {
 		go func() {
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
@@ -1684,8 +1709,10 @@ func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					if err := local.RemoveStaleTemps(tmpCleanupAge); err != nil {
-						log.Printf("tier: temp cleanup: %v", err)
+					for i, s := range sweepers {
+						if err := s.RemoveStaleTemps(tmpCleanupAge); err != nil {
+							log.Printf("tier: temp cleanup %s: %v", names[i], err)
+						}
 					}
 				}
 			}
@@ -1808,14 +1835,15 @@ func (t *TieredStore) sentinelMtime() int64 {
 // read.
 const controlFallbackInterval = time.Minute
 
-// tmpCleanupAge is how long a hot-pool .tmp file must sit untouched before
-// the cleanup sweep removes it. Kept far above any realistic single-upload
-// duration and well below the "leftovers accumulate" timescale: an
-// interrupted PUT's staging file disappears within a day, a still-running
-// multi-hour upload keeps its mtime fresh and survives. Discovery
-// background: the sweep used to pass the scan interval, which could be
-// minutes — every upload slower than that had its .tmp deleted mid-stream
-// (2026-08 review).
+// tmpCleanupAge is how long a hot-pool staging key must sit untouched
+// before the cleanup sweep removes it (local: file mtime, s3store:
+// LastModified). Kept far above any realistic single-upload duration and
+// well below the "leftovers accumulate" timescale: an interrupted PUT's
+// staging key disappears within a day, a still-running multi-hour upload
+// keeps its mtime fresh and survives. Discovery background: the sweep
+// used to pass the scan interval, which could be minutes — every upload
+// slower than that had its staging file deleted mid-stream (2026-08
+// review).
 const tmpCleanupAge = 24 * time.Hour
 
 // consumeControl applies the control table to the running policy. The

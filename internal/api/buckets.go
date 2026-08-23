@@ -50,6 +50,36 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, reque
 	writeXML(w, http.StatusOK, requestID, res)
 }
 
+// unimplementedSubresources are S3 sub-resource parameters this proxy does
+// not implement. They are rejected with NotImplemented on EVERY verb that
+// carries them — not just GET — because falling through is destructive: a
+// bucket DELETE ?tagging used to delete the whole bucket, an object DELETE
+// ?tagging deleted the object itself, PUT ?versioning created a bucket (or
+// 409'd on an existing one), and PUT ?acl would have replaced the object
+// bytes with the ACL XML. S3 clients managing these sub-resources (aws
+// s3api, rclone bucket-level calls) must get a clean error instead of a
+// surprising mutation.
+// Discovery background: 2026-08 review — only the bucket GET path had a
+// sub-resource gate; the bucket PUT/DELETE and object PUT/DELETE paths
+// ignored the query entirely.
+func hasUnimplementedSubresource(q url.Values) bool {
+	for _, p := range []string{
+		"tagging", "acl", "policy", "cors", "lifecycle", "versions",
+		"versioning", "retention", "legal-hold", "replication",
+		"encryption", "object-lock", "website", "notification",
+		"requestPayment", "accelerate", "logging", "torrent", "attributes",
+	} {
+		if q.Has(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func subresourceNotImplemented(w http.ResponseWriter, r *http.Request, requestID string) {
+	writeError(w, r, &s3Err{status: http.StatusNotImplemented, code: "NotImplemented", message: "A header you provided implies functionality that is not implemented."}, requestID)
+}
+
 // serveBucket dispatches bucket-scoped operations (path is exactly /bucket).
 func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, bucket string, q url.Values) {
 	switch r.Method {
@@ -71,14 +101,18 @@ func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, 
 			}{Xmlns: s3Namespace, Status: "Suspended"})
 		case q.Has("uploads"):
 			s.handleListMultipartUploads(w, r, requestID, bucket)
-		case q.Has("versions") || q.Has("tagging") || q.Has("acl") || q.Has("policy") || q.Has("cors") || q.Has("lifecycle"):
+		case hasUnimplementedSubresource(q):
 			// Unimplemented sub-resources get a clean S3 error instead of
 			// a silent fallthrough to list.
-			writeError(w, r, &s3Err{status: http.StatusNotImplemented, code: "NotImplemented", message: "A header you provided implies functionality that is not implemented."}, requestID)
+			subresourceNotImplemented(w, r, requestID)
 		default:
 			s.handleListObjects(w, r, requestID, bucket)
 		}
 	case http.MethodPut:
+		if hasUnimplementedSubresource(q) {
+			subresourceNotImplemented(w, r, requestID)
+			return
+		}
 		s.handleCreateBucket(w, r, requestID, bucket)
 	case http.MethodHead:
 		if err := s.tier.HeadBucket(r.Context(), bucket); err != nil {
@@ -91,6 +125,12 @@ func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, 
 		}
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
+		if hasUnimplementedSubresource(q) {
+			// DELETE /bucket?tagging etc. must not reach DeleteBucket —
+			// S3 clients use these to remove sub-resources, not the bucket.
+			subresourceNotImplemented(w, r, requestID)
+			return
+		}
 		if err := s.tier.DeleteBucket(r.Context(), bucket); err != nil {
 			switch {
 			case errors.Is(err, store.ErrNotFound):

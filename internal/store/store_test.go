@@ -37,3 +37,39 @@ func TestReviewChunkedPutUnknownSize(t *testing.T) {
 		t.Fatalf("body %q", b)
 	}
 }
+
+// TestIsTierTmpName — the sweeps' shape gate (local disk sweep AND the
+// s3store remote sweep) decides what may be deleted under a bucket
+// literally named "tmp", so the accepted shapes must be exactly the tier's
+// staging ones: the 32-hex write nonce and the 64-hex content id, each
+// optionally suffixed with the .tmp / .meta.json staging suffixes. Anything
+// else (shorter names, uppercase hex, non-hex) must not match, or a user
+// object in bucket "tmp" could be swept by age.
+//
+// Discovery background: 2026-08 review — the first fix accepted only 64
+// hex, missing the real 32-hex nonce leftover; and the shape gate doubles
+// as the protection for user buckets named "tmp", so its boundaries are
+// worth pinning down directly.
+func TestIsTierTmpName(t *testing.T) {
+	nonce32 := strings.Repeat("a", 32)
+	hex64 := strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{nonce32, true},                     // finalized staging (the real leftover shape)
+		{hex64, true},                       // content id (defensive)
+		{nonce32 + TmpSuffix, true},         // in-flight staging
+		{nonce32 + MetaSuffix, true},        // finalized sidecar
+		{hex64 + MetaSuffix, true},          // content-id sidecar (defensive)
+		{nonce32[:31], false},               // wrong length
+		{strings.ToUpper(nonce32), false},   // uppercase is not the staging convention
+		{strings.Repeat("g", 32), false},    // non-hex
+		{"real-object", false},              // ordinary user object in bucket "tmp"
+		{"real-object" + MetaSuffix, false}, // its sidecar
+	} {
+		if got := IsTierTmpName(tc.name); got != tc.want {
+			t.Errorf("IsTierTmpName(%q) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

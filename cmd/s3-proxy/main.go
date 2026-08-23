@@ -86,6 +86,11 @@ type config struct {
 	ClientCreds []cred        `json:"client_creds"`
 	Pools       []poolConfig  `json:"pools"`
 	Tiering     tieringConfig `json:"tiering"`
+
+	// MaxObjectBytes caps single-object size (0 = unlimited). Objects that
+	// can never migrate to a cold pool over size-capped links would sit in
+	// the hot quota forever; refusing the write beats stuck resources.
+	MaxObjectBytes int64 `json:"max_object_bytes"`
 }
 
 func loadConfig(path string) (config, error) {
@@ -153,6 +158,19 @@ func (c config) validate() error {
 			// remotes). Require prefix mode.
 			if p.Bucket == "" {
 				return fmt.Errorf("pool %q (s3): bucket is required (prefix mode) — per-bucket mode is incompatible with content dedup", p.Name)
+			}
+			// Region feeds both SigV4 signing and the CreateBucket
+			// LocationConstraint. AWS tolerates an absent region
+			// (us-east-1), but non-AWS providers break in confusing ways:
+			// R2 requires the literal "auto" in the signature, and a
+			// wrong region surfaces as a 403 on the FIRST request, not at
+			// startup. Fail here with a clear message instead (the
+			// s3store.New us-east-1 default below is only a safety net
+			// for programmatic users). Discovery background: 2026-08
+			// review — an empty region reached the SDK verbatim and the
+			// failure was a cryptic first-request 403.
+			if p.Region == "" {
+				return fmt.Errorf("pool %q (s3) needs region (use \"auto\" for Cloudflare R2)", p.Name)
 			}
 		default:
 			return fmt.Errorf("pool %q: unknown backend %q (want local or s3)", p.Name, p.Backend)
@@ -252,7 +270,7 @@ func main() {
 	defer cancel()
 	go t.Run(ctx, cfg.Tiering.ScanInterval.Duration)
 
-	handler, err := api.New(t, creds, cfg.Region, cfg.BaseHost, cfg.StateDir)
+	handler, err := api.New(t, creds, cfg.Region, cfg.BaseHost, cfg.StateDir, cfg.MaxObjectBytes)
 	if err != nil {
 		log.Fatal(err)
 	}

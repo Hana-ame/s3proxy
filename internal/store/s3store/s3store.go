@@ -59,6 +59,18 @@ func New(name string, cfg Config) (*Store, error) {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 5 * time.Minute
 	}
+	if cfg.Region == "" {
+		// The AWS SDK refuses to resolve any endpoint (even with
+		// BaseEndpoint set) for an empty region: "A region must be set
+		// when sending requests to S3". The s3-proxy config validator
+		// rejects empty regions outright (R2 needs the literal "auto"),
+		// so this default is only a safety net for programmatic users of
+		// this package, for whom us-east-1 is the correct AWS default.
+		// Discovery background: 2026-08 review — the pool config
+		// validator required ak/sk/bucket but not region, and the empty
+		// value reached aws.Config verbatim.
+		cfg.Region = "us-east-1"
+	}
 	hc := &http.Client{
 		Timeout: cfg.Timeout,
 		Transport: &http.Transport{
@@ -357,6 +369,52 @@ func (s *Store) remoteBucketForPrefix(keyPrefix string) string {
 	return b
 }
 
+// RemoveStaleTemps deletes staging leftovers ("tmp/<hex>") older than age.
+// The tier streams content-hash writes to "tmp/<nonce>" (store.TmpPrefix),
+// then either renames the key out to the content id or deletes it; an
+// interruption between those steps leaves the key on the remote forever —
+// it has no suffix to catch, and Rebuild skips the whole namespace. The
+// local pool sweeps its own disk for the same leftovers; this is the S3
+// counterpart, and it shares the shape gate (store.IsTierTmpName) so both
+// backends reclaim exactly the same set of keys.
+//
+// Only the staging shapes are matched: a user bucket literally named "tmp"
+// (in prefix mode it maps to this same "tmp/" prefix) must never have its
+// real objects swept by age. Entries without a LastModified timestamp are
+// kept (no age evidence = never delete).
+func (s *Store) RemoveStaleTemps(age time.Duration) error {
+	cutoff := time.Now().Add(-age)
+	startAfter := ""
+	for {
+		pg, err := s.List(context.Background(), store.TmpPrefix, startAfter, 1000)
+		if err != nil {
+			// A bucket that was never EnsureBucket'ed lists as
+			// ErrNotFound — nothing to sweep.
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		for _, it := range pg.Entries {
+			if !store.IsTierTmpName(strings.TrimPrefix(it.Key, store.TmpPrefix)) {
+				continue
+			}
+			if it.LastModified.IsZero() || it.LastModified.After(cutoff) {
+				continue
+			}
+			// Not-found races with a concurrent delete are fine; any
+			// other failure aborts the sweep (retried next tick).
+			if err := s.Delete(context.Background(), it.Key); err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+		if !pg.IsTruncated || pg.NextToken == "" {
+			return nil
+		}
+		startAfter = pg.NextToken
+	}
+}
+
 func (s *Store) EnsureBucket(ctx context.Context, bucket string) error {
 	target := bucket
 	if s.cfg.Bucket != "" {
@@ -368,14 +426,21 @@ func (s *Store) EnsureBucket(ctx context.Context, bucket string) error {
 	// NotFound (or any error like 403 with permission to create) — attempt
 	// creation; if it already appeared concurrently, creation errors out
 	// and we accept BucketAlreadyOwnedByYou.
-	_, err := s.cli.CreateBucket(ctx, &s3.CreateBucketInput{
-		Bucket: aws.String(target),
-		// AWS requires LocationConstraint for any region other than
-		// us-east-1; MinIO/R2 ignore it.
-		CreateBucketConfiguration: &types.CreateBucketConfiguration{
+	in := &s3.CreateBucketInput{Bucket: aws.String(target)}
+	// AWS requires LocationConstraint for any region other than us-east-1;
+	// MinIO ignores it, and providers that do NOT accept it must not
+	// receive it: R2 (region "auto") answers InvalidLocationConstraint to an
+	// unrecognized constraint and the bucket silently never gets created.
+	// Discovery background: 2026-08 review — the constraint was sent
+	// unconditionally with cfg.Region. New() guarantees a non-empty region
+	// (defaulting empty to us-east-1), so the only special case left is
+	// "auto".
+	if s.cfg.Region != "auto" {
+		in.CreateBucketConfiguration = &types.CreateBucketConfiguration{
 			LocationConstraint: types.BucketLocationConstraint(s.cfg.Region),
-		},
-	})
+		}
+	}
+	_, err := s.cli.CreateBucket(ctx, in)
 	if err != nil {
 		var apiErr smithy.APIError
 		if errors.As(err, &apiErr) && (apiErr.ErrorCode() == "BucketAlreadyOwnedByYou" || apiErr.ErrorCode() == "BucketAlreadyExists") {

@@ -7,6 +7,8 @@ package api
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,23 +26,45 @@ type Server struct {
 	baseHost string // optional; enables virtual-host style addressing
 	uploads  *uploadStore
 	now      func() time.Time
+
+	// maxObjectBytes rejects uploads larger than this at the door
+	// (0 = unlimited). Rationale: every stored byte must eventually be
+	// migratable to cold pools over links with per-request size caps
+	// (Cloudflare proxied tunnels cap at 100MB); an object that can never
+	// migrate would sit in the hot pool forever, evicting the cache quota
+	// but unreachable by the offload loop. Failing the write early beats
+	// a stuck resource. Discovery background: 2026-08 deployment — chatto
+	// assets behind a CF-tunneled cold pool made oversized writes a real
+	// failure mode, so the limit is enforced per object AND per part AND
+	// on multipart complete (assembled total).
+	maxObjectBytes int64
 }
 
 // New wires the frontend to a tiered store. stateDir hosts transient upload
-// part state.
-func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDir string) (*Server, error) {
+// part state; maxObjectBytes <= 0 disables the size cap.
+func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDir string, maxObjectBytes int64) (*Server, error) {
 	us, err := newUploadStore(stateDir)
 	if err != nil {
 		return nil, err
 	}
 	return &Server{
-		tier:     t,
-		creds:    creds,
-		region:   region,
-		baseHost: baseHost,
-		uploads:  us,
-		now:      time.Now,
+		tier:           t,
+		creds:          creds,
+		region:         region,
+		baseHost:       baseHost,
+		uploads:        us,
+		now:            time.Now,
+		maxObjectBytes: maxObjectBytes,
 	}, nil
+}
+
+// errTooLarge is the S3 error for uploads over the configured cap.
+func (s *Server) errTooLarge() *s3Err {
+	return &s3Err{
+		status:  http.StatusBadRequest,
+		code:    "EntityTooLarge",
+		message: fmt.Sprintf("Your proposed upload exceeds the maximum allowed size (%d bytes).", s.maxObjectBytes),
+	}
 }
 
 func newRequestID() string {
@@ -52,7 +76,48 @@ func newRequestID() string {
 // ServeHTTP is the S3 API entry point.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	requestID := newRequestID()
-	s.serve(w, r, requestID)
+	// Access log: exactly one line per request carrying method, target,
+	// status, bytes, latency and the request id echoed in the response
+	// headers (x-amz-request-id). Before this existed the API layer was
+	// completely silent — auth failures and 5xx left no trace server-side
+	// and could only be diagnosed from client error bodies.
+	start := s.now()
+	sw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	s.serve(sw, r, requestID)
+	log.Printf("api: %s %s -> %d %dB %s ip=%s rid=%s",
+		r.Method, r.URL.RequestURI(), sw.status, sw.written,
+		s.now().Sub(start).Round(100*time.Microsecond),
+		hostOnly(r.RemoteAddr), requestID)
+}
+
+// statusWriter records the status code and byte count a handler produced so
+// the access log can report them. Flush is forwarded because object GET
+// streams benefit from chunked flushing behind proxies; without it net/http
+// would just buffer more aggressively, but forwarding keeps behavior
+// identical to the bare ResponseWriter.
+type statusWriter struct {
+	http.ResponseWriter
+	status  int
+	written int64
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	if w.status == 0 || w.status == http.StatusOK {
+		w.status = code
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(b []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(b)
+	w.written += int64(n)
+	return n, err
+}
+
+func (w *statusWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string) {
@@ -71,6 +136,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 
 	// Authentication is required for everything except CORS preflight.
 	if _, ok := verifySigV4(r, s.creds, s.now()); !ok {
+		// Auth rejections are security-relevant: log the access key the
+		// client *claims* (parsed from its Credential element) so an
+		// operator can tell unknown keys apart from bad signatures made
+		// with a valid key id. The client only ever sees the generic 403
+		// body, so this line is the sole server-side evidence.
+		log.Printf("api: auth rejected %s %s ak=%q ip=%s rid=%s",
+			r.Method, r.URL.RequestURI(), claimedAK(r), hostOnly(r.RemoteAddr), requestID)
 		writeError(w, r, &s3Err{
 			status:  http.StatusForbidden,
 			code:    "SignatureDoesNotMatch",

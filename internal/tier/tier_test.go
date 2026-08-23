@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"s3proxy/internal/store"
+	"s3proxy/internal/store/local"
 )
 
 // clock is a test time source; injected via SetNow so idle/quota policy
@@ -79,6 +80,68 @@ func mustNotExist(t *testing.T, tier *TieredStore, bucket, key string) {
 	t.Helper()
 	if _, err := tier.HeadObject(context.Background(), bucket, key); err != store.ErrNotFound {
 		t.Fatalf("expected %s/%s to be gone, got %v", bucket, key, err)
+	}
+}
+
+// TestRunSweepsColdPools — tier.Run's temp sweep used to clean the hot
+// pool only; an interrupted migration (process kill mid-transfer) leaves
+// "<id>.tmp" in the COLD local pool root, which accumulated forever (only
+// Rebuild reclaimed finalized orphans, and a ".tmp" leftover is not even a
+// valid resource key). The sweep now runs on every pool implementing
+// RemoveStaleTemps; a live finalized "<id>" at the cold root must survive
+// even when old (it may be referenced — only the index decides its fate).
+//
+// Discovery background: 2026-08 review — extending the sweep from hot-only
+// to all pools; verified against the local sweep's shape gate (root-level
+// "<64hex>.tmp" is matched only WITH the ".tmp" suffix, see
+// local.RemoveStaleTemps).
+func TestRunSweepsColdPools(t *testing.T) {
+	hotDir, coldDir := t.TempDir(), t.TempDir()
+	hot, err := local.New("hot", hotDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold, err := local.New("cold", coldDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tier, err := New([]store.Store{hot, cold}, Config{Hot: "hot", Cold: []string{"cold"}}, t.TempDir()+"/tier.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tier.Close() })
+
+	id := strings.Repeat("e", 64)
+	leftover := coldDir + "/" + id + store.TmpSuffix // interrupted migration
+	live := coldDir + "/" + strings.Repeat("f", 64)  // finalized resource
+	for _, p := range []string{leftover, live} {
+		if err := os.WriteFile(p, []byte("bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	for _, p := range []string{leftover, live} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tier.Run(ctx, 10*time.Millisecond)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(leftover); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cold-pool migration leftover not swept")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("live cold-pool resource swept: %v", err)
 	}
 }
 
