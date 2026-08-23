@@ -139,7 +139,39 @@ func mapErr(err error) error {
 	return err
 }
 
+func s3Ext(key, contentType string) string {
+	if !store.IsContentID(key) {
+		return ""
+	}
+	return store.ExtForContentType(contentType)
+}
+
+func (s *Store) findExtVariant(ctx context.Context, bareKey string) string {
+	// Raw S3 list to find bareKey.<ext> without going through our stripping List.
+	bucket := s.remoteBucketForPrefix(bareKey)
+	if bucket == "" {
+		bucket, _ = s.splitKey(bareKey)
+	}
+	out, err := s.cli.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket:  aws.String(bucket),
+		Prefix:  aws.String(bareKey),
+		MaxKeys: aws.Int32(10),
+	})
+	if err != nil {
+		return ""
+	}
+	for _, obj := range out.Contents {
+		if obj.Key != nil && strings.HasPrefix(*obj.Key, bareKey+".") {
+			return *obj.Key
+		}
+	}
+	return ""
+}
+
 func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string, opts store.PutOptions) (store.ObjectInfo, error) {
+	if ext := s3Ext(key, contentType); ext != "" {
+		key += ext
+	}
 	bucket, objKey := s.splitKey(key)
 	if objKey == "" {
 		return store.ObjectInfo{}, fmt.Errorf("s3store: key %q has no object part", key)
@@ -237,6 +269,15 @@ func (s *Store) Get(ctx context.Context, key string, rng store.Range) (store.Get
 		in.Range = aws.String(rs)
 	}
 	out, err := s.cli.GetObject(ctx, in)
+	if err != nil && store.IsContentID(key) && mapErr(err) == store.ErrNotFound {
+		if rawKey := s.findExtVariant(ctx, key); rawKey != "" {
+			bucket, objKey = s.splitKey(rawKey)
+			in.Bucket = aws.String(bucket)
+			in.Key = aws.String(objKey)
+			out, err = s.cli.GetObject(ctx, in)
+			key = rawKey
+		}
+	}
 	if err != nil {
 		return store.GetResult{}, mapErr(err)
 	}
@@ -290,6 +331,15 @@ func parseContentRange(cr string) (start, end int64, ok bool) {
 func (s *Store) Head(ctx context.Context, key string) (store.ObjectInfo, error) {
 	bucket, objKey := s.splitKey(key)
 	out, err := s.cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(objKey)})
+	if err != nil && store.IsContentID(key) && mapErr(err) == store.ErrNotFound {
+		// Bare id not found; look for id.<ext> variant via raw S3 list (bypass
+		// our List's bare-id stripping, which would hide the extension).
+		if rawKey := s.findExtVariant(ctx, key); rawKey != "" {
+			bucket, objKey = s.splitKey(rawKey)
+			out, err = s.cli.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(bucket), Key: aws.String(objKey)})
+			key = rawKey
+		}
+	}
 	if err != nil {
 		return store.ObjectInfo{}, mapErr(err)
 	}
@@ -314,10 +364,22 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 		return nil
 	}
 	_, err := s.cli.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bucket), Key: aws.String(objKey)})
+	if err != nil && !(store.IsContentID(key) && mapErr(err) == store.ErrNotFound) {
+		return mapErr(err)
+	}
+	// Also delete ext variant if it exists (migration case) via raw list.
+	if store.IsContentID(key) {
+		if rawKey := s.findExtVariant(ctx, key); rawKey != "" {
+			bkt, okey := s.splitKey(rawKey)
+			s.cli.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(bkt), Key: aws.String(okey)})
+		}
+	}
 	return mapErr(err)
 }
 
 func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, maxKeys int) (store.ListOutput, error) {
+	// Strip extension for callers that list bare ids (tier rebuild).
+	// We keep the raw List, then normalize content-id keys back to bare.
 	if maxKeys <= 0 || maxKeys > 1000 {
 		maxKeys = 1000
 	}
@@ -341,8 +403,13 @@ func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, m
 		if obj.Key == nil {
 			continue
 		}
+		k := *obj.Key
+		// Normalize id.<ext> back to bare id for tier's logical view.
+		if bare := strings.TrimSuffix(k, filepathExt(k)); bare != k && store.IsContentID(bare) {
+			k = bare
+		}
 		info := store.ObjectInfo{
-			Key:          *obj.Key,
+			Key:          k,
 			Size:         deref(obj.Size, 0),
 			ETag:         derefStr(obj.ETag),
 			StorageClass: "STANDARD",
@@ -355,7 +422,26 @@ func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, m
 		}
 		res.Entries = append(res.Entries, info)
 	}
+	// Dedupe bare ids that appeared as both id and id.<ext> during migration window.
+	seen := make(map[string]struct{}, len(res.Entries))
+	deduped := res.Entries[:0]
+	for _, e := range res.Entries {
+		if _, ok := seen[e.Key]; ok {
+			continue
+		}
+		seen[e.Key] = struct{}{}
+		deduped = append(deduped, e)
+	}
+	res.Entries = deduped
 	return res, nil
+}
+
+func filepathExt(k string) string {
+	// Only treat the final dot-segment as extension for bare-id keys.
+	if idx := strings.LastIndex(k, "."); idx >= 0 {
+		return k[idx:]
+	}
+	return ""
 }
 
 // remoteBucketForPrefix derives the physical remote bucket used for a List
@@ -488,6 +574,14 @@ func (s *Store) Buckets(ctx context.Context) ([]string, error) {
 // followed by a delete of the source. Used by the tier layer to finalize
 // content-addressed writes (temporary key -> sha256 name).
 func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
+	// Destination content ids gain an extension for ls readability.
+	if store.IsContentID(toKey) {
+		if h, err := s.Head(ctx, fromKey); err == nil {
+			if ext := store.ExtForContentType(h.ContentType); ext != "" {
+				toKey += ext
+			}
+		}
+	}
 	fromBucket, fromObj := s.splitKey(fromKey)
 	toBucket, toObj := s.splitKey(toKey)
 	if fromBucket != toBucket {

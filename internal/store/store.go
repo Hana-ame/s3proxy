@@ -24,6 +24,61 @@ func md5sum(b []byte) []byte {
 	return h[:]
 }
 
+// ExtForContentType maps a Content-Type to a filesystem extension for tier
+// pools. Entities are content-addressed by id, but an extension on the
+// physical file makes `ls` human-readable. Same bytes => same ext, so dedup
+// stays safe (first writer's mime wins). Empty or unknown types get no suffix.
+func ExtForContentType(ct string) string {
+	// Strip parameters like "; charset=utf-8".
+	if i := strings.Index(ct, ";"); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	switch ct {
+	case "image/jpeg":
+		return ".jpg"
+	case "image/png":
+		return ".png"
+	case "image/webp":
+		return ".webp"
+	case "image/avif":
+		return ".avif"
+	case "image/gif":
+		return ".gif"
+	case "image/heic", "image/heif":
+		return ".heic"
+	case "video/mp4":
+		return ".mp4"
+	case "video/webm":
+		return ".webm"
+	case "application/pdf":
+		return ".pdf"
+	case "text/plain":
+		return ".txt"
+	case "application/json":
+		return ".json"
+	case "application/octet-stream", "":
+		return ""
+	default:
+		return ""
+	}
+}
+
+// IsContentID reports whether key looks like a finalized tier content id
+// (64 lower-hex chars, no slash). Only these get an extension.
+func IsContentID(key string) bool {
+	if len(key) != 64 {
+		return false
+	}
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return !strings.Contains(key, "/")
+}
+
 // ErrNotFound is returned by plugin methods when the requested bucket or
 // object does not exist in that backend. The tier layer translates it into
 // S3 404 semantics and uses it to trigger read-through probing of other pools.

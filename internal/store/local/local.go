@@ -59,6 +59,29 @@ func (s *Store) objectPath(key string) string {
 	return filepath.Join(s.root, filepath.FromSlash(key))
 }
 
+// extSuffix returns the extension for a content id key, empty for staging keys.
+func extSuffix(key, contentType string) string {
+	if !store.IsContentID(key) {
+		return ""
+	}
+	return store.ExtForContentType(contentType)
+}
+
+// resolvePath finds the on-disk path for a content id, trying both bare id
+// and id.<ext> forms for backwards compat (pre-ext objects are bare).
+func (s *Store) resolvePath(key string) (string, error) {
+	base := s.objectPath(key)
+	if _, err := os.Stat(base); err == nil {
+		return base, nil
+	}
+	matches, _ := filepath.Glob(base + ".*")
+	if len(matches) > 0 {
+		sort.Strings(matches)
+		return matches[0], nil
+	}
+	return base, nil // not found; caller will get ErrNotFound on open
+}
+
 // validKey rejects segments that could escape the data root (path traversal)
 // or confuse the sidecar layout. Discovery background: the old s3-store
 // upstream had no such guard and let "PUT /bucket/../etc/x" write outside
@@ -135,7 +158,8 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, co
 	if !validKey(key) {
 		return store.ObjectInfo{}, fmt.Errorf("local: invalid key %q", key)
 	}
-	objPath := s.objectPath(key)
+	ext := extSuffix(key, contentType)
+	objPath := s.objectPath(key) + ext
 	if err := os.MkdirAll(filepath.Dir(objPath), 0o755); err != nil {
 		return store.ObjectInfo{}, err
 	}
@@ -210,7 +234,10 @@ func (s *Store) Get(ctx context.Context, key string, rng store.Range) (store.Get
 	if !validKey(key) {
 		return store.GetResult{}, store.ErrNotFound
 	}
-	objPath := s.objectPath(key)
+	objPath, err := s.resolvePath(key)
+	if err != nil {
+		return store.GetResult{}, err
+	}
 	sc, err := s.loadSidecar(objPath)
 	if err != nil {
 		return store.GetResult{}, err
@@ -289,7 +316,10 @@ func (s *Store) Head(ctx context.Context, key string) (store.ObjectInfo, error) 
 	if !validKey(key) {
 		return store.ObjectInfo{}, store.ErrNotFound
 	}
-	objPath := s.objectPath(key)
+	objPath, err := s.resolvePath(key)
+	if err != nil {
+		return store.ObjectInfo{}, err
+	}
 	sc, err := s.loadSidecar(objPath)
 	if err != nil {
 		return store.ObjectInfo{}, err
@@ -315,13 +345,19 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if !validKey(key) {
 		return nil
 	}
-	objPath := s.objectPath(key)
-	if err := os.Remove(objPath); err != nil && !os.IsNotExist(err) {
-		return err
+	// Remove both bare and ext forms for backwards compat.
+	for _, p := range []string{s.objectPath(key), func() string { q, _ := s.resolvePath(key); return q }()} {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		os.Remove(p + store.MetaSuffix)
+		os.Remove(p + store.TmpSuffix)
+		// Also clean any other ext variants that might exist.
+		for _, m := range func() []string { ms, _ := filepath.Glob(s.objectPath(key) + ".*"); return ms }() {
+			os.Remove(m)
+			os.Remove(m + store.MetaSuffix)
+		}
 	}
-	// Best-effort sidecar cleanup; missing sidecar is fine.
-	os.Remove(objPath + store.MetaSuffix)
-	os.Remove(objPath + store.TmpSuffix)
 	return nil
 }
 
@@ -352,6 +388,11 @@ func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, m
 		key := filepath.ToSlash(rel)
 		if strings.HasSuffix(key, store.MetaSuffix) || strings.HasSuffix(key, store.TmpSuffix) {
 			return nil
+		}
+		// Physical files may carry an extension (id.<ext>) for ls
+		// readability; strip it for the tier's logical key (bare id).
+		if bare := strings.TrimSuffix(key, filepath.Ext(key)); bare != key && store.IsContentID(bare) {
+			key = bare
 		}
 		if !strings.HasPrefix(key, keyPrefix) {
 			return nil
@@ -483,11 +524,20 @@ func (s *Store) RemoveStaleTemps(age time.Duration) error {
 // temporary file is renamed into place without copying. Overwriting an
 // existing target (same id written twice concurrently) is safe: the content
 // is identical by construction.
+//
+// When the destination is a content id, the physical file gains an extension
+// derived from the staged sidecar's ContentType for `ls` readability.
 func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 	if !validKey(fromKey) || !validKey(toKey) {
 		return fmt.Errorf("local: rename %q -> %q: invalid key", fromKey, toKey)
 	}
-	from, to := s.objectPath(fromKey), s.objectPath(toKey)
+	from := s.objectPath(fromKey)
+	toBase := s.objectPath(toKey)
+	ext := ""
+	if sc, err := s.loadSidecar(from); err == nil && store.IsContentID(toKey) {
+		ext = store.ExtForContentType(sc.ContentType)
+	}
+	to := toBase + ext
 	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
 		return err
 	}
@@ -499,8 +549,6 @@ func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 	if _, err := os.Stat(from + store.MetaSuffix); err == nil {
 		os.Rename(from+store.MetaSuffix, to+store.MetaSuffix)
 	} else {
-		// Overwrite case: drop the old sidecar, the new bytes' metadata
-		// will be written by the caller's Put path on demand.
 		os.Remove(to + store.MetaSuffix)
 	}
 	return nil
