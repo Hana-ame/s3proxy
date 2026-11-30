@@ -7,11 +7,19 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v5
         with:
@@ -26,6 +34,11 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+
+      # 校验 go.sum 与模块缓存一致：依赖被篡改或 go.sum 漏项时在这里就炸，
+      # 不用等到构建机上 go build 才报 checksum mismatch。
+      - name: Module integrity
+        run: go mod verify
 
       - name: Vet
         run: go vet ./...
@@ -67,3 +80,41 @@ jobs:
 
       - name: Build
         run: go build ./...
+
+  # release.yml 只在打 tag 时交叉编译；如果某个 GOOS/GOARCH 组合坏了，
+  # 发现时间是「发版那一刻」。这个 job 把同一份矩阵搬到每个 PR 上，
+  # 用 CGO_ENABLED=0 复刻发布条件（modernc.org/sqlite 是纯 Go，不需要 cgo）。
+  cross-compile:
+    name: Cross-compile (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build every cmd for ${{ matrix.goos }}/${{ matrix.goarch }}
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p /tmp/cross
+          for cmd in ./cmd/*/; do
+            name=$(basename "$cmd")
+            go build -trimpath -ldflags "-s -w" -o "/tmp/cross/${name}" "$cmd"
+            echo "✓ ${name} ($(du -h "/tmp/cross/${name}" | cut -f1))"
+          done
+          test -s /tmp/cross/s3-proxy
+          test -s /tmp/cross/s3-store
