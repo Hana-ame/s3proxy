@@ -239,6 +239,7 @@ func postPolicy(t *testing.T, expiration time.Time, conditions []any) string {
 	// them here (empty-prefix starts-with matches any value) alongside the
 	// caller's case-specific conditions.
 	conditions = append([]any{
+		[]any{"starts-with", "$key", ""},
 		[]any{"starts-with", "$x-amz-algorithm", ""},
 		[]any{"starts-with", "$x-amz-credential", ""},
 		[]any{"starts-with", "$x-amz-date", ""},
