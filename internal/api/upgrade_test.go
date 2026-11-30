@@ -234,6 +234,17 @@ func TestUpgradeCredPolicyAllowedPrefixes(t *testing.T) {
 
 func postPolicy(t *testing.T, expiration time.Time, conditions []any) string {
 	t.Helper()
+	// The server enforces that every submitted form field is covered by a
+	// policy condition. postFields() always sends these fixed fields, so admit
+	// them here (empty-prefix starts-with matches any value) alongside the
+	// caller's case-specific conditions.
+	conditions = append([]any{
+		[]any{"starts-with", "$x-amz-algorithm", ""},
+		[]any{"starts-with", "$x-amz-credential", ""},
+		[]any{"starts-with", "$x-amz-date", ""},
+		[]any{"starts-with", "$content-type", ""},
+		[]any{"starts-with", "$success_action_status", ""},
+	}, conditions...)
 	doc, err := json.Marshal(map[string]any{
 		"expiration": expiration.UTC().Format(time.RFC3339),
 		"conditions": conditions,
