@@ -244,13 +244,22 @@ func postPolicy(t *testing.T, expiration time.Time, conditions []any) string {
 	return base64.StdEncoding.EncodeToString(doc)
 }
 
+// postSigningNow returns the current UTC time used to build a fresh POST
+// policy signature. The server enforces a 15-minute skew window on
+// x-amz-date, so a hard-coded date would make these tests expire.
+func postSigningNow() time.Time {
+	return time.Now().UTC()
+}
+
 func postFields(t *testing.T, policy, sig string) [][2]string {
 	t.Helper()
-	date := "20261130"
+	now := postSigningNow()
+	date := now.Format(yyyymmdd)
 	return [][2]string{
 		{"key", "uploads/${filename}"},
 		{"x-amz-algorithm", awsAlgorithm},
 		{"x-amz-credential", testAK + "/" + date + "/us-east-1/s3/aws4_request"},
+		{"x-amz-date", now.Format(iso8601Basic)},
 		{"policy", policy},
 		{"x-amz-signature", sig},
 		{"content-type", "text/plain"},
@@ -259,7 +268,7 @@ func postFields(t *testing.T, policy, sig string) [][2]string {
 }
 
 func postSig(policy string) string {
-	return signatureHex(testSK, "20261130", "us-east-1", "s3", policy)
+	return signatureHex(testSK, postSigningNow().Format(yyyymmdd), "us-east-1", "s3", policy)
 }
 
 func buildPostBody(t *testing.T, fields [][2]string, filename string, content []byte) (string, *bytes.Buffer) {

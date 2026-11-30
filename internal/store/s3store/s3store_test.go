@@ -255,7 +255,9 @@ func TestS3EnsureBucketLocationConstraint(t *testing.T) {
 		region   string
 		wantBody bool // whether the CreateBucket body carries LocationConstraint
 	}{
-		{"us-east-1", true},
+		// AWS S3 forbids a LocationConstraint for us-east-1 (the default
+		// region) and R2 rejects the "auto" constraint; both must be omitted.
+		{"us-east-1", false},
 		{"auto", false},
 	} {
 		st, backend, _ := newTestStore(t, Config{Region: tc.region, Bucket: "archive"})
