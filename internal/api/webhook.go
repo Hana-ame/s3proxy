@@ -39,12 +39,12 @@ type webhookTask struct {
 }
 
 type webhookDispatcher struct {
-	client             *http.Client
-	allowMetaClient    *http.Client
-	ch                 chan webhookTask
-	wg                 sync.WaitGroup
-	mu                 sync.RWMutex
-	closed             bool
+	client          *http.Client
+	allowMetaClient *http.Client
+	ch              chan webhookTask
+	wg              sync.WaitGroup
+	mu              sync.RWMutex
+	closed          bool
 }
 
 func isMetadataIP(ip net.IP) bool {
