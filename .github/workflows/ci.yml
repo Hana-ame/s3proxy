@@ -35,5 +35,35 @@ jobs:
       - name: Test
         run: go test -race -count=1 ./...
 
+      # Per-test names in the log, so a reviewer can point at the exact test
+      # that guards a behaviour instead of trusting a package-level "ok".
+      - name: Test list (upgrade features)
+        run: go test -race -count=1 -run 'TestUpgrade' -v ./internal/api/ | tee /tmp/upgrade.tests
+
+      - name: Assert upgrade tests all ran
+        run: |
+          # Every feature added in the 2026-11 upgrade must have at least one
+          # test; a silently deleted test is otherwise invisible in a green run.
+          for name in \
+            TestUpgradeHealthzIsUnauthenticated \
+            TestUpgradeHealthzRequiresAuthForWrites \
+            TestUpgradePublicReadBucket \
+            TestUpgradePublicReadPrefixIsScoped \
+            TestUpgradeCredPolicyReadOnly \
+            TestUpgradeCredPolicyAllowedPrefixes \
+            TestUpgradePresignedPostHappyPath \
+            TestUpgradePresignedPostRejectsTamperedSignature \
+            TestUpgradePresignedPostRejectsExpiredPolicy \
+            TestUpgradePresignedPostEnforcesContentLengthRange \
+            TestUpgradeWebhookEventMatching \
+            TestUpgradeWebhookDeliversObjectCreated
+          do
+            if ! grep -q -- "--- PASS: $name" /tmp/upgrade.tests; then
+              echo "MISSING or FAILED: $name"
+              exit 1
+            fi
+            echo "ok $name"
+          done
+
       - name: Build
         run: go build ./...
