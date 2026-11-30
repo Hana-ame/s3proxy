@@ -22,7 +22,7 @@ import (
 )
 
 // serveObject dispatches one object-scoped request.
-func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string, q url.Values) {
+func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, ak, bucket, key string, q url.Values) {
 	// Every object op requires the bucket to exist; AWS answers
 	// NoSuchBucket (404) otherwise. Without the gate the tier lazily
 	// auto-created the bucket on first write, so a typo'd PUT silently
@@ -55,15 +55,15 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 			s.handleListParts(w, r, requestID, bucket, key, q.Get("uploadId"))
 			return
 		}
-		s.handleGetObject(w, r, requestID, bucket, key)
+		s.handleGetObject(w, r, requestID, ak, bucket, key)
 	case http.MethodHead:
 		s.handleHeadObject(w, r, requestID, bucket, key)
 	case http.MethodPut:
 		switch {
 		case q.Has("partNumber") && q.Has("uploadId"):
-			s.handleUploadPart(w, r, requestID, bucket, key, q)
+			s.handleUploadPart(w, r, requestID, ak, bucket, key, q)
 		case r.Header.Get("x-amz-copy-source") != "":
-			s.handleCopyObject(w, r, requestID, bucket, key)
+			s.handleCopyObject(w, r, requestID, ak, bucket, key)
 		case hasUnimplementedSubresource(q):
 			// PUT /key?acl etc. must not reach the plain PUT path, which
 			// would REPLACE the object bytes with the sub-resource XML.
@@ -76,7 +76,7 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 		if q.Has("uploadId") {
 			// AbortMultipartUpload. A second abort of the same upload must
 			// yield NoSuchUpload (404), not a silent 204.
-			if err := s.uploads.abort(q.Get("uploadId")); err != nil {
+			if err := s.uploads.abort(bucket, key, q.Get("uploadId")); err != nil {
 				if errors.Is(err, store.ErrNotFound) {
 					writeError(w, r, &s3Err{status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified multipart upload does not exist."}, requestID)
 					return
@@ -97,6 +97,7 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 			writeError(w, r, fmtErr("%v", err), requestID)
 			return
 		}
+		s.emitObjectEvent("s3:ObjectRemoved:Delete", bucket, key, "", 0)
 		w.WriteHeader(http.StatusNoContent)
 	case http.MethodPost:
 		switch {
@@ -114,9 +115,7 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 	}
 }
 
-// parseRange parses an S3 Range header into a store.Range. Mirrors the
-// s3-store implementation; sanity for start>=size is left to the backend's
-// resolved span (which bounds-checkes against its own object size).
+// parseRange parses an S3 Range header into a store.Range.
 func parseRange(header string, size int64) (store.Range, bool, error) {
 	if header == "" {
 		return store.Range{}, false, nil
@@ -129,10 +128,16 @@ func parseRange(header string, size int64) (store.Range, bool, error) {
 		return store.Range{}, false, errors.New("only single ranges are supported")
 	}
 	parts := strings.SplitN(spec, "-", 2)
+	if len(parts) != 2 {
+		return store.Range{}, true, errors.New("invalid range format")
+	}
 	if strings.TrimSpace(parts[0]) == "" {
 		suffix, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 		if err != nil || suffix <= 0 {
 			return store.Range{}, false, errors.New("invalid suffix range")
+		}
+		if size == 0 {
+			return store.Range{}, true, errors.New("range not satisfiable for empty object")
 		}
 		if suffix > size {
 			suffix = size
@@ -144,7 +149,7 @@ func parseRange(header string, size int64) (store.Range, bool, error) {
 		return store.Range{}, false, errors.New("invalid start range")
 	}
 	if start >= size {
-		return store.Range{}, false, errors.New("start beyond object size")
+		return store.Range{}, true, errors.New("start beyond object size")
 	}
 	if strings.TrimSpace(parts[1]) == "" {
 		return store.Range{Start: start, End: -1}, true, nil
@@ -231,7 +236,19 @@ func writeObjectHeaders(w http.ResponseWriter, e *tier.Entry) {
 	h.Set("Accept-Ranges", "bytes")
 }
 
-func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string) {
+func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, requestID, ak, bucket, key string) {
+	q := r.URL.Query()
+	respCT := q.Get("response-content-type")
+	respCD := q.Get("response-content-disposition")
+	if (respCT != "" || respCD != "") && ak == "" {
+		writeError(w, r, &s3Err{
+			status:  http.StatusBadRequest,
+			code:    "InvalidRequest",
+			message: "Request specific response headers cannot be used for anonymous GET requests.",
+		}, requestID)
+		return
+	}
+
 	e, err := s.tier.HeadObject(r.Context(), bucket, key)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -284,12 +301,12 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 	} else {
 		w.Header().Set("Content-Length", strconv.FormatInt(e.Size, 10))
 	}
-	// response-content-* overrides used by presigned downloads.
-	if ct := r.URL.Query().Get("response-content-type"); ct != "" {
-		w.Header().Set("Content-Type", ct)
+	// response-content-* overrides used by authenticated / presigned downloads.
+	if respCT != "" {
+		w.Header().Set("Content-Type", respCT)
 	}
-	if cd := r.URL.Query().Get("response-content-disposition"); cd != "" {
-		w.Header().Set("Content-Disposition", cd)
+	if respCD != "" {
+		w.Header().Set("Content-Disposition", respCD)
 	}
 	w.WriteHeader(status)
 	if r.Method != http.MethodHead {
@@ -447,7 +464,17 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 			writeError(w, r, cerr, requestID)
 			return
 		}
-		body = s.limitReader(r.Body)
+		verified, hasSHA256, serr := wrapPayloadSHA256(r, r.Body)
+		if serr != nil {
+			writeError(w, r, serr, requestID)
+			return
+		}
+		if hasSHA256 {
+			// Force EOF-driven io.Copy so sha256VerifyReader checks the
+			// digest before PutObject commits.
+			size = -1
+		}
+		body = s.limitReader(verified)
 	}
 
 	e, err := s.tier.PutObject(r.Context(), bucket, key, body, size, tier.PutOpts{
@@ -459,6 +486,11 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 	if err != nil {
 		if errors.Is(err, tier.ErrBadDigest) {
 			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 you specified did not match what we received."}, requestID)
+			return
+		}
+		var shaErr errSHA256Mismatch
+		if errors.As(err, &shaErr) {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "XAmzContentSHA256Mismatch", message: "The provided 'x-amz-content-sha256' header does not match what was computed."}, requestID)
 			return
 		}
 		var cm *checksumMismatch
@@ -525,11 +557,16 @@ func userMetadata(r *http.Request) map[string]string {
 // references the source's content id, so NO bytes are copied at all. The
 // tier fallback (stream through hot) is unnecessary; CopyObject is the
 // zero-copy path by construction.
-func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string) {
+func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, requestID, ak, bucket, key string) {
 	src := r.Header.Get("x-amz-copy-source")
 	srcBucket, srcKey, ok := parseCopySource(src)
 	if !ok {
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid copy source."}, requestID)
+		return
+	}
+	// Enforce read permission on the copy source before probing or reading it.
+	if perr := s.checkCredPolicy(ak, http.MethodGet, srcBucket, srcKey); perr != nil {
+		writeError(w, r, perr, requestID)
 		return
 	}
 	// Self-copy (srcBucket/srcKey == dst) is a no-op mapping insert: same
@@ -580,7 +617,8 @@ func parseCopySource(src string) (bucket, key string, ok bool) {
 		return "", "", false
 	}
 	// The source is URL-encoded by most SDKs (aws-cli sends the raw key).
-	if dec, err := url.QueryUnescape(rest); err == nil && dec != "" {
+	// Use PathUnescape so literal '+' in object keys is preserved.
+	if dec, err := url.PathUnescape(rest); err == nil && dec != "" {
 		rest = dec
 	}
 	return b, rest, true

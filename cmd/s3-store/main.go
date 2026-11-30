@@ -19,8 +19,9 @@ import (
 )
 
 func main() {
-	listen := flag.String("listen", "0.0.0.0:9002", "listen address")
+	listen := flag.String("listen", "127.0.0.1:9002", "listen address")
 	data := flag.String("data", "data", "data directory")
+	authToken := flag.String("auth-token", os.Getenv("S3_STORE_AUTH_TOKEN"), "optional bearer token for HTTP authentication (or set S3_STORE_AUTH_TOKEN)")
 	flag.Parse()
 
 	if err := os.MkdirAll(*data, 0o755); err != nil {
@@ -44,7 +45,7 @@ func main() {
 	// leftovers need manual cleanup — documented in README "已知限制".
 	srv := &http.Server{
 		Addr:              *listen,
-		Handler:           local.NewHTTPHandler(s),
+		Handler:           local.NewHTTPHandlerWithAuth(s, *authToken),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       5 * time.Minute,
 	}

@@ -29,8 +29,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -139,19 +141,24 @@ func setControl(db *sql.DB, k, v string) {
 // touchSentinel signals the proxy to consume the rows just written: the
 // proxy watches this file's mtime instead of polling the DB.
 func touchSentinel(dbPath string) {
-	f, err := os.OpenFile(dbPath+".ctl", os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(dbPath+".ctl", os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		fatal(err)
 	}
 	if _, err := f.Write([]byte("1")); err != nil {
+		f.Close()
 		fatal(err)
 	}
 	f.Close()
 }
 
-// parseBytes accepts bare bytes or KB/MB/GB/TB/KiB/MiB/GiB/TiB suffixes.
+// parseBytes accepts non-negative bare bytes or KB/MB/GB/TB/KiB/MiB/GiB/TiB suffixes.
 func parseBytes(s string) (int64, error) {
+	orig := s
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("parse bytes %q: empty value", orig)
+	}
 	mult := int64(1)
 	upper := strings.ToUpper(s)
 	for _, suf := range []struct {
@@ -165,9 +172,15 @@ func parseBytes(s string) (int64, error) {
 			break
 		}
 	}
-	var n int64
-	if _, err := fmt.Sscanf(s, "%d", &n); err != nil {
-		return 0, fmt.Errorf("parse bytes %q: %w", s, err)
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse bytes %q: %w", orig, err)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("parse bytes %q: negative value not allowed", orig)
+	}
+	if mult > 1 && n > math.MaxInt64/mult {
+		return 0, fmt.Errorf("parse bytes %q: value overflows int64", orig)
 	}
 	return n * mult, nil
 }

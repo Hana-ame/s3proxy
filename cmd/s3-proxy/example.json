@@ -33,7 +33,7 @@
     "cold": ["r2-cold"],
     "cold_after": "720h",
     "scan_interval": "1h",
-    "max_hot_bytes": "0",
+    "max_hot_bytes": 0,
     "promote_on_access": true
   }
 }

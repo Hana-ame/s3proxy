@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"net/http"
 	"net/url"
 	"sort"
@@ -29,6 +31,66 @@ const (
 	// in seconds (7 days); URLs demanding more are rejected outright.
 	maxPresignExpires = 604800
 )
+
+// errSHA256Mismatch signals that the streamed request body's SHA-256 digest
+// did not match the client-supplied X-Amz-Content-Sha256 header.
+type errSHA256Mismatch struct{}
+
+func (errSHA256Mismatch) Error() string {
+	return "x-amz-content-sha256 mismatch"
+}
+
+type sha256VerifyReader struct {
+	r        io.Reader
+	h        hash.Hash
+	expected string
+	verified bool
+}
+
+func (v *sha256VerifyReader) Read(p []byte) (int, error) {
+	n, err := v.r.Read(p)
+	if n > 0 {
+		v.h.Write(p[:n])
+	}
+	if err == io.EOF && !v.verified {
+		v.verified = true
+		got := hex.EncodeToString(v.h.Sum(nil))
+		if !hmac.Equal([]byte(got), []byte(v.expected)) {
+			return n, errSHA256Mismatch{}
+		}
+	}
+	return n, err
+}
+
+// wrapPayloadSHA256 wraps body with a streaming SHA-256 verifier when the
+// request carries a concrete X-Amz-Content-Sha256 digest (not UNSIGNED-PAYLOAD
+// and not STREAMING-*). Returns (wrapped, true, nil) when verification is
+// active so callers know to read until EOF.
+func wrapPayloadSHA256(r *http.Request, body io.Reader) (io.Reader, bool, *s3Err) {
+	hdr := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	if hdr == "" {
+		hdr = strings.TrimSpace(r.URL.Query().Get("X-Amz-Content-Sha256"))
+	}
+	if hdr == "" || hdr == unsignedPayload || strings.HasPrefix(hdr, "STREAMING-") {
+		return body, false, nil
+	}
+	expected := strings.ToLower(hdr)
+	if len(expected) != 64 {
+		return nil, false, &s3Err{
+			status:  http.StatusBadRequest,
+			code:    "XAmzContentSHA256Mismatch",
+			message: "The provided 'x-amz-content-sha256' header does not match what was computed.",
+		}
+	}
+	if _, err := hex.DecodeString(expected); err != nil {
+		return nil, false, &s3Err{
+			status:  http.StatusBadRequest,
+			code:    "XAmzContentSHA256Mismatch",
+			message: "The provided 'x-amz-content-sha256' header does not match what was computed.",
+		}
+	}
+	return &sha256VerifyReader{r: body, h: sha256.New(), expected: expected}, true, nil
+}
 
 // verifySigV4 validates the SigV4 signature on r using the shared client
 // credentials. It supports both header-based Authorization and presigned
@@ -68,6 +130,15 @@ func claimedAK(r *http.Request) string {
 	return ""
 }
 
+func hasSignedHeader(signedHeaders, target string) bool {
+	for _, h := range strings.Split(signedHeaders, ";") {
+		if strings.ToLower(strings.TrimSpace(h)) == target {
+			return true
+		}
+	}
+	return false
+}
+
 func verifyHeaderSig(r *http.Request, auth string, creds map[string]string, now time.Time) (string, bool) {
 	parts := strings.SplitN(auth, " ", 2)
 	if len(parts) != 2 || parts[0] != awsAlgorithm {
@@ -86,8 +157,11 @@ func verifyHeaderSig(r *http.Request, auth string, creds map[string]string, now 
 	if credential == "" || signature == "" || signedHeaders == "" {
 		return "", false
 	}
+	if !hasSignedHeader(signedHeaders, "host") {
+		return "", false
+	}
 	credParts := strings.Split(credential, "/")
-	if len(credParts) != 5 {
+	if len(credParts) != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
 		return "", false
 	}
 	ak, date, region, service := credParts[0], credParts[1], credParts[2], credParts[3]
@@ -113,7 +187,7 @@ func verifyHeaderSig(r *http.Request, auth string, creds map[string]string, now 
 		canonicalURI(r.URL),
 		canonicalQuery(r.URL),
 		canonicalHeaders,
-		signedHeaders,
+		strings.ToLower(signedHeaders),
 		payloadHash,
 	}, "\n")
 
@@ -133,6 +207,9 @@ func verifyHeaderSig(r *http.Request, auth string, creds map[string]string, now 
 
 func verifyQuerySig(r *http.Request, creds map[string]string, now time.Time) (string, bool) {
 	q := r.URL.Query()
+	if q.Get("X-Amz-Algorithm") != awsAlgorithm {
+		return "", false
+	}
 	credential := q.Get("X-Amz-Credential")
 	signature := q.Get("X-Amz-Signature")
 	signedHeaders := q.Get("X-Amz-SignedHeaders")
@@ -141,8 +218,11 @@ func verifyQuerySig(r *http.Request, creds map[string]string, now time.Time) (st
 	if credential == "" || signature == "" || signedHeaders == "" || dateStr == "" {
 		return "", false
 	}
+	if !hasSignedHeader(signedHeaders, "host") {
+		return "", false
+	}
 	credParts := strings.Split(credential, "/")
-	if len(credParts) != 5 {
+	if len(credParts) != 5 || credParts[3] != "s3" || credParts[4] != "aws4_request" {
 		return "", false
 	}
 	ak, date, region, service := credParts[0], credParts[1], credParts[2], credParts[3]
@@ -151,7 +231,7 @@ func verifyQuerySig(r *http.Request, creds map[string]string, now time.Time) (st
 		return "", false
 	}
 	signingTime, err := time.Parse(iso8601Basic, dateStr)
-	if err != nil {
+	if err != nil || date != signingTime.UTC().Format(yyyymmdd) {
 		return "", false
 	}
 	expires, err := strconv.ParseInt(expiresStr, 10, 64)
@@ -190,7 +270,7 @@ func verifyQuerySig(r *http.Request, creds map[string]string, now time.Time) (st
 		canonicalURI(r.URL),
 		canonical,
 		canonicalHeaders,
-		signedHeaders,
+		strings.ToLower(signedHeaders),
 		payloadHash,
 	}, "\n")
 
@@ -225,11 +305,18 @@ func absDur(d time.Duration) time.Duration {
 	return d
 }
 
+// trimAll implements AWS SigV4 Trimall: trims leading/trailing whitespace and
+// collapses sequential spaces/tabs into a single space.
+func trimAll(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 // buildCanonicalHeaders renders the canonical header block for the headers
 // listed in signedHeaders, reading values from the request.
 func buildCanonicalHeaders(r *http.Request, signedHeaders string) (string, bool) {
 	var b strings.Builder
-	for _, name := range strings.Split(signedHeaders, ";") {
+	for _, rawName := range strings.Split(signedHeaders, ";") {
+		name := strings.ToLower(strings.TrimSpace(rawName))
 		if name == "" {
 			continue
 		}
@@ -240,7 +327,7 @@ func buildCanonicalHeaders(r *http.Request, signedHeaders string) (string, bool)
 			if host == "" {
 				host = r.URL.Host
 			}
-			values = []string{host}
+			values = []string{trimAll(host)}
 		case "content-length":
 			// Go's server moves Content-Length out of r.Header into
 			// r.ContentLength, but the signer may include it in the
@@ -251,9 +338,12 @@ func buildCanonicalHeaders(r *http.Request, signedHeaders string) (string, bool)
 			if !ok {
 				return "", false
 			}
-			values = h
+			values = make([]string, len(h))
+			for i, v := range h {
+				values[i] = trimAll(v)
+			}
 		}
-		b.WriteString(strings.ToLower(name))
+		b.WriteString(name)
 		b.WriteString(":")
 		b.WriteString(strings.Join(values, ","))
 		b.WriteString("\n")
@@ -290,7 +380,9 @@ func canonicalQueryString(u *url.URL, exclude string) (string, error) {
 	sort.Strings(keys)
 	var parts []string
 	for _, k := range keys {
-		for _, v := range vals[k] {
+		vs := append([]string(nil), vals[k]...)
+		sort.Strings(vs)
+		for _, v := range vs {
 			parts = append(parts, awsEncode(k)+"="+awsEncode(v))
 		}
 	}

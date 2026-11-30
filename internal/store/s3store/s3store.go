@@ -521,7 +521,7 @@ func (s *Store) EnsureBucket(ctx context.Context, bucket string) error {
 	// unconditionally with cfg.Region. New() guarantees a non-empty region
 	// (defaulting empty to us-east-1), so the only special case left is
 	// "auto".
-	if s.cfg.Region != "auto" {
+	if s.cfg.Region != "auto" && s.cfg.Region != "us-east-1" {
 		in.CreateBucketConfiguration = &types.CreateBucketConfiguration{
 			LocationConstraint: types.BucketLocationConstraint(s.cfg.Region),
 		}

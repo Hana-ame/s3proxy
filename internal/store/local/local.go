@@ -7,7 +7,7 @@
 //
 //	<root>/<bucket>/<key...>          object bytes
 //	<root>/<bucket>/<key>.meta.json   sidecar: ContentType/ETag/Modified
-//	<root>/<bucket>/<key>.tmp         in-flight writes (cleaned by WriteTemp)
+//	<root>/<bucket>/<key>.*.tmp       in-flight writes (created via CreateTemp)
 //
 // The sidecar exists so the plugin remains self-describing for index rebuilds
 // (see tier); it does not store tier information.
@@ -18,6 +18,7 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -28,6 +29,16 @@ import (
 
 	"s3proxy/internal/store"
 )
+
+// knownContentExts is the deterministic list of extensions that
+// store.ExtForContentType may append to content-addressed files.
+var knownContentExts = []string{
+	".avif", ".gif", ".heic", ".jpg", ".json",
+	".mp4", ".pdf", ".png", ".txt", ".webm", ".webp",
+}
+
+// errSymlinkNotAllowed is returned when a path component inside root is a symlink.
+var errSymlinkNotAllowed = errors.New("local: symlink traversal is not allowed")
 
 // Staging suffixes / namespace are shared with the s3store sweep; see
 // store.TmpPrefix / store.IsTierTmpName. Finalized-but-unconsumed entries
@@ -59,6 +70,29 @@ func (s *Store) objectPath(key string) string {
 	return filepath.Join(s.root, filepath.FromSlash(key))
 }
 
+// checkNoSymlink verifies that no existing path component beneath s.root for
+// relSlash (forward-slash separated) is a symbolic link.
+func (s *Store) checkNoSymlink(relSlash string) error {
+	cur := s.root
+	for _, seg := range strings.Split(relSlash, "/") {
+		if seg == "" {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return errSymlinkNotAllowed
+		}
+	}
+	return nil
+}
+
 // extSuffix returns the extension for a content id key, empty for staging keys.
 func extSuffix(key, contentType string) string {
 	if !store.IsContentID(key) {
@@ -67,17 +101,34 @@ func extSuffix(key, contentType string) string {
 	return store.ExtForContentType(contentType)
 }
 
-// resolvePath finds the on-disk path for a content id, trying both bare id
-// and id.<ext> forms for backwards compat (pre-ext objects are bare).
+// resolvePath finds the on-disk path for key. For content ids, it tries both
+// bare id and known legal id.<ext> forms (never matching .tmp or .meta.json).
+// For arbitrary non-content-id keys, it never globs or appends extensions.
 func (s *Store) resolvePath(key string) (string, error) {
+	if err := s.checkNoSymlink(key); err != nil {
+		return "", err
+	}
 	base := s.objectPath(key)
-	if _, err := os.Stat(base); err == nil {
+	if fi, err := os.Lstat(base); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", errSymlinkNotAllowed
+		}
 		return base, nil
 	}
-	matches, _ := filepath.Glob(base + ".*")
-	if len(matches) > 0 {
-		sort.Strings(matches)
-		return matches[0], nil
+	if store.IsContentID(key) {
+		for _, ext := range knownContentExts {
+			cand := base + ext
+			if strings.HasSuffix(cand, store.TmpSuffix) || strings.HasSuffix(cand, store.MetaSuffix) {
+				continue
+			}
+			fi, err := os.Lstat(cand)
+			if err == nil {
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return "", errSymlinkNotAllowed
+				}
+				return cand, nil
+			}
+		}
 	}
 	return base, nil // not found; caller will get ErrNotFound on open
 }
@@ -106,7 +157,13 @@ type sidecar struct {
 
 func (s *Store) loadSidecar(objPath string) (sidecar, error) {
 	var m sidecar
-	data, err := os.ReadFile(objPath + store.MetaSuffix)
+	metaPath := objPath + store.MetaSuffix
+	if fi, err := os.Lstat(metaPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return m, errSymlinkNotAllowed
+		}
+	}
+	data, err := os.ReadFile(metaPath)
 	if err != nil {
 		// A missing sidecar is tolerated on rebuild: the file itself is
 		// the source of truth for size, and zero metadata is fine for a
@@ -128,13 +185,27 @@ func (s *Store) saveSidecar(objPath string, m sidecar) error {
 	if err != nil {
 		return err
 	}
-	// Write to a temp file then rename so readers never observe a torn
-	// sidecar (same pattern as the object bytes themselves).
-	tmp := objPath + store.MetaSuffix + store.TmpSuffix
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	// Write to a unique temp file then rename so concurrent writers never
+	// collide on a fixed .tmp name and readers never observe a torn sidecar.
+	f, err := os.CreateTemp(filepath.Dir(objPath), filepath.Base(objPath)+store.MetaSuffix+".*"+store.TmpSuffix)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, objPath+store.MetaSuffix)
+	tmp := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, objPath+store.MetaSuffix); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // fileMD5 returns the hex MD5 of a file's bytes; the local plugin's ETag
@@ -159,18 +230,25 @@ func (s *Store) Put(ctx context.Context, key string, r io.Reader, size int64, co
 		return store.ObjectInfo{}, fmt.Errorf("local: invalid key %q", key)
 	}
 	ext := extSuffix(key, contentType)
+	if err := s.checkNoSymlink(key + ext); err != nil {
+		return store.ObjectInfo{}, err
+	}
 	objPath := s.objectPath(key) + ext
 	if err := os.MkdirAll(filepath.Dir(objPath), 0o755); err != nil {
 		return store.ObjectInfo{}, err
 	}
-	// Write to <key>.tmp then rename: an interrupted PUT never leaves a
-	// half-written object visible under its final name, and concurrent
-	// readers keep seeing either the old or the new object, never a mix.
-	tmp := objPath + store.TmpSuffix
-	f, err := os.Create(tmp)
+	// Re-check after MkdirAll to guard against symlinked intermediate directories.
+	if err := s.checkNoSymlink(key + ext); err != nil {
+		return store.ObjectInfo{}, err
+	}
+	// Write to a unique temp file then rename: an interrupted PUT never leaves
+	// a half-written object visible under its final name, and concurrent writes
+	// to the same key never clobber each other's temp file.
+	f, err := os.CreateTemp(filepath.Dir(objPath), filepath.Base(objPath)+".*"+store.TmpSuffix)
 	if err != nil {
 		return store.ObjectInfo{}, err
 	}
+	tmp := f.Name()
 	if size > 0 {
 		if _, err := io.CopyN(f, r, size); err != nil {
 			f.Close()
@@ -324,12 +402,15 @@ func (s *Store) Head(ctx context.Context, key string) (store.ObjectInfo, error) 
 	if err != nil {
 		return store.ObjectInfo{}, err
 	}
-	st, err := os.Stat(objPath)
+	st, err := os.Lstat(objPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return store.ObjectInfo{}, store.ErrNotFound
 		}
 		return store.ObjectInfo{}, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return store.ObjectInfo{}, errSymlinkNotAllowed
 	}
 	return store.ObjectInfo{
 		Key:          key,
@@ -345,17 +426,29 @@ func (s *Store) Delete(ctx context.Context, key string) error {
 	if !validKey(key) {
 		return nil
 	}
-	// Remove both bare and ext forms for backwards compat.
-	for _, p := range []string{s.objectPath(key), func() string { q, _ := s.resolvePath(key); return q }()} {
+	if err := s.checkNoSymlink(key); err != nil {
+		return err
+	}
+	base := s.objectPath(key)
+	removeOne := func(p string) error {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		os.Remove(p + store.MetaSuffix)
-		os.Remove(p + store.TmpSuffix)
-		// Also clean any other ext variants that might exist.
-		for _, m := range func() []string { ms, _ := filepath.Glob(s.objectPath(key) + ".*"); return ms }() {
-			os.Remove(m)
-			os.Remove(m + store.MetaSuffix)
+		_ = os.Remove(p + store.MetaSuffix)
+		_ = os.Remove(p + store.TmpSuffix)
+		return nil
+	}
+	if err := removeOne(base); err != nil {
+		return err
+	}
+	// Only content-addressed keys may have known extension variants; never
+	// glob arbitrary user keys (which could delete sibling files like a.txt
+	// when deleting key "a").
+	if store.IsContentID(key) {
+		for _, ext := range knownContentExts {
+			if err := removeOne(base + ext); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -377,6 +470,9 @@ func (s *Store) List(ctx context.Context, keyPrefix string, startAfter string, m
 				return filepath.SkipDir
 			}
 			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
 		if d.IsDir() {
 			return nil
@@ -428,11 +524,20 @@ func (s *Store) EnsureBucket(ctx context.Context, bucket string) error {
 	if !validKey(bucket) {
 		return fmt.Errorf("local: invalid bucket name %q", bucket)
 	}
+	if err := s.checkNoSymlink(bucket); err != nil {
+		return err
+	}
 	return os.MkdirAll(filepath.Join(s.root, bucket), 0o755)
 }
 
 func (s *Store) BucketExists(ctx context.Context, bucket string) (bool, error) {
-	st, err := os.Stat(filepath.Join(s.root, bucket))
+	if !validKey(bucket) {
+		return false, nil
+	}
+	if err := s.checkNoSymlink(bucket); err != nil {
+		return false, err
+	}
+	st, err := os.Lstat(filepath.Join(s.root, bucket))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return false, nil
@@ -449,6 +554,9 @@ func (s *Store) Buckets(ctx context.Context) ([]string, error) {
 	}
 	var out []string
 	for _, e := range entries {
+		if e.Type()&os.ModeSymlink != 0 {
+			continue
+		}
 		if e.IsDir() && validKey(e.Name()) {
 			out = append(out, e.Name())
 		}
@@ -461,35 +569,17 @@ func (s *Store) Buckets(ctx context.Context) ([]string, error) {
 // Only tier-created staging shapes are matched (see store.IsTierTmpName):
 //   - "tmp/<hex>" — the tier streams content-hash writes here (nonce = 32
 //     hex chars, tier.newTmpKey; the local pool stages the bytes as
-//     "tmp/<nonce>.tmp" while writing), then either renames that into the
+//     "tmp/<nonce>.*.tmp" while writing), then either renames that into the
 //     content id (new content), deletes it (dedup hit / bad digest) — or
 //     crashes / fails between the two. A "tmp/<nonce>" left behind has no
 //     ".tmp" suffix, so the old suffix-only sweep missed it forever
 //     (2026-08 review). The .tmp/.meta.json staging suffixes are optional.
-//   - "<64hex>.tmp" at the pool ROOT — an interrupted promote transfer
-//     writing to the hot pool (content ids live at the root, see
-//     tier.transfer; the local pool has no "data/" prefix). The root branch
-//     additionally requires the ".tmp" suffix: a finalized "<id>" at the
-//     root is a LIVE resource, and its file mtime is the migration time, so
-//     an old object would look "stale" and get swept (data loss).
-//
-// User objects always live under "bucket/key" (a slash), so an object whose
-// key merely ends in ".tmp" — e.g. "photos/raw.tmp" in any bucket — is
-// never matched. This is deliberately STRICTER than the old store-wide
-// ".tmp" suffix sweep, which deleted such objects after 24h of no writes
-// (the S3 backend never had that hazard). The cost: an interrupted direct
-// pool Put (standalone s3-store HTTP API, which never runs a sweep anyway)
-// leaves "<key>.tmp" behind forever — same class as the finalized orphans
-// the README documents as Rebuild-reclaimed.
-//
-// "tmp" is a legal bucket name: a user bucket "tmp" whose object happens to
-// be named like staging can still be swept by age (documented tier
-// convention, see store.TmpPrefix). The shape gate is shared with the
-// s3store sweep so both backends reclaim the same leftovers.
+//   - "<64hex>.*.tmp" or "<64hex>.tmp" at the pool ROOT — an interrupted
+//     promote transfer writing to the hot pool.
 func (s *Store) RemoveStaleTemps(age time.Duration) error {
 	cutoff := time.Now().Add(-age)
 	return filepath.WalkDir(s.root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		rel, err := filepath.Rel(s.root, path)
@@ -503,9 +593,10 @@ func (s *Store) RemoveStaleTemps(age time.Duration) error {
 		var isStaging bool
 		switch {
 		case strings.HasPrefix(rel, store.TmpPrefix):
-			isStaging = store.IsTierTmpName(strings.TrimPrefix(rel, store.TmpPrefix))
+			name := strings.TrimPrefix(rel, store.TmpPrefix)
+			isStaging = store.IsTierTmpName(stripTempNonce(name))
 		case !strings.Contains(rel, "/") && strings.HasSuffix(rel, store.TmpSuffix):
-			isStaging = store.IsTierTmpName(strings.TrimSuffix(rel, store.TmpSuffix))
+			isStaging = store.IsTierTmpName(stripTempNonce(rel))
 		}
 		if !isStaging {
 			return nil
@@ -516,6 +607,21 @@ func (s *Store) RemoveStaleTemps(age time.Duration) error {
 		}
 		return nil
 	})
+}
+
+// stripTempNonce removes the ".<rand>.tmp" suffix created by os.CreateTemp
+// (or a plain ".tmp") so store.IsTierTmpName matches both forms.
+func stripTempNonce(name string) string {
+	if strings.HasSuffix(name, store.TmpSuffix) {
+		noTmp := strings.TrimSuffix(name, store.TmpSuffix)
+		if idx := strings.LastIndex(noTmp, "."); idx > 0 {
+			cand := noTmp[:idx]
+			if store.IsTierTmpName(cand) {
+				return cand
+			}
+		}
+	}
+	return name
 }
 
 // Rename moves an object to another key within the same root. The tier
@@ -531,6 +637,12 @@ func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 	if !validKey(fromKey) || !validKey(toKey) {
 		return fmt.Errorf("local: rename %q -> %q: invalid key", fromKey, toKey)
 	}
+	if err := s.checkNoSymlink(fromKey); err != nil {
+		return err
+	}
+	if err := s.checkNoSymlink(toKey); err != nil {
+		return err
+	}
 	from := s.objectPath(fromKey)
 	toBase := s.objectPath(toKey)
 	ext := ""
@@ -538,6 +650,9 @@ func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 		ext = store.ExtForContentType(sc.ContentType)
 	}
 	to := toBase + ext
+	if err := s.checkNoSymlink(toKey + ext); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
 		return err
 	}
@@ -546,7 +661,7 @@ func (s *Store) Rename(ctx context.Context, fromKey, toKey string) error {
 	}
 	// Move the sidecar along. If it is missing (tmp write did not finish
 	// sidecar yet) ignore; the target keeps whatever metadata it had.
-	if _, err := os.Stat(from + store.MetaSuffix); err == nil {
+	if _, err := os.Lstat(from + store.MetaSuffix); err == nil {
 		os.Rename(from+store.MetaSuffix, to+store.MetaSuffix)
 	} else {
 		os.Remove(to + store.MetaSuffix)

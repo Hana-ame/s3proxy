@@ -29,7 +29,7 @@ type commonPrefixXML struct {
 	Prefix string `xml:"Prefix"`
 }
 
-func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, requestID, bucket string) {
+func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, requestID, ak, bucket string) {
 	q := r.URL.Query()
 	maxKeys := 1000
 	if v := q.Get("max-keys"); v != "" {
@@ -72,10 +72,65 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, reque
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
-	res, err := s.tier.ListObjects(r.Context(), params)
-	if err != nil {
-		writeError(w, r, fmtErr("%v", err), requestID)
-		return
+
+	var res tier.ListResult
+	if _, restricted := s.hasAllowedPrefixRestriction(ak); !restricted {
+		var err error
+		res, err = s.tier.ListObjects(r.Context(), params)
+		if err != nil {
+			writeError(w, r, fmtErr("%v", err), requestID)
+			return
+		}
+	} else {
+		// Filter results against ak's AllowedPrefixes while preserving pagination.
+		scan := params
+		if scan.MaxKeys == 0 {
+			pg, err := s.tier.ListObjects(r.Context(), scan)
+			if err != nil {
+				writeError(w, r, fmtErr("%v", err), requestID)
+				return
+			}
+			res = pg
+		} else {
+			scan.MaxKeys = 1000
+			for {
+				pg, err := s.tier.ListObjects(r.Context(), scan)
+				if err != nil {
+					writeError(w, r, fmtErr("%v", err), requestID)
+					return
+				}
+				for _, e := range pg.Entries {
+					if !s.isObjectKeyAllowed(ak, bucket, e.Key) {
+						continue
+					}
+					if len(res.Entries)+len(res.CommonPrefixes) >= maxKeys {
+						res.IsTruncated = true
+						break
+					}
+					res.Entries = append(res.Entries, e)
+					res.NextToken = bucket + "/" + e.Key
+				}
+				if !res.IsTruncated {
+					for _, cp := range pg.CommonPrefixes {
+						if !s.isCommonPrefixAllowed(ak, bucket, cp) {
+							continue
+						}
+						if len(res.Entries)+len(res.CommonPrefixes) >= maxKeys {
+							res.IsTruncated = true
+							break
+						}
+						res.CommonPrefixes = append(res.CommonPrefixes, cp)
+						if bucket+"/"+cp > res.NextToken {
+							res.NextToken = bucket + "/" + cp
+						}
+					}
+				}
+				if res.IsTruncated || !pg.IsTruncated || pg.NextToken == "" {
+					break
+				}
+				scan.StartAfter = pg.NextToken
+			}
+		}
 	}
 
 	// Next-page pointers: the index token is absolute ("bucket/key"); S3
@@ -224,7 +279,7 @@ type deleteResultXML struct {
 
 // handleDeleteObjects implements POST ?delete, the multi-object delete
 // protocol rclone and aws s3api use for bulk removal.
-func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, requestID, bucket string) {
+func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, requestID, ak, bucket string) {
 	// AWS answers NoSuchBucket for a missing target bucket; the tier's
 	// DeleteObject is idempotent and would otherwise report every key as
 	// deleted. Discovery background: 2026-08 review.
@@ -262,14 +317,23 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, req
 			}{Key: key, Code: "InvalidArgument", Message: "Invalid key"})
 			continue
 		}
+		if perr := s.checkCredPolicy(ak, http.MethodDelete, bucket, key); perr != nil {
+			out.Errors = append(out.Errors, struct {
+				Key     string `xml:"Key"`
+				Code    string `xml:"Code"`
+				Message string `xml:"Message"`
+			}{Key: key, Code: perr.code, Message: perr.message})
+			continue
+		}
 		if err := s.tier.DeleteObject(r.Context(), bucket, key); err != nil {
 			out.Errors = append(out.Errors, struct {
 				Key     string `xml:"Key"`
 				Code    string `xml:"Code"`
 				Message string `xml:"Message"`
-			}{Key: key, Code: "InternalError", Message: err.Error()})
+			}{Key: key, Code: "InternalError", Message: "We encountered an internal error. Please try again."})
 			continue
 		}
+		s.emitObjectEvent("s3:ObjectRemoved:Delete", bucket, key, "", 0)
 		if !req.Quiet {
 			out.Deleted = append(out.Deleted, struct {
 				Key string `xml:"Key"`

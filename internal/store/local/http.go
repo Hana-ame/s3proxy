@@ -9,13 +9,16 @@ package local
 // buckets, ListObjectsV2 with prefix/continuation tokens, byte ranges.
 
 import (
+	"crypto/subtle"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"s3proxy/internal/store"
@@ -23,10 +26,27 @@ import (
 
 const ns = "http://s3.amazonaws.com/doc/2006-03-01/"
 
-// NewHTTPHandler exposes s as an HTTP S3 endpoint.
+// NewHTTPHandler exposes s as an HTTP S3 endpoint without authentication.
 func NewHTTPHandler(s *Store) http.Handler {
+	return NewHTTPHandlerWithAuth(s, "")
+}
+
+// NewHTTPHandlerWithAuth exposes s as an HTTP S3 endpoint, requiring a
+// "Bearer <authToken>" Authorization header when authToken is non-empty.
+func NewHTTPHandlerWithAuth(s *Store, authToken string) http.Handler {
 	mux := http.NewServeMux()
+	expected := ""
+	if authToken != "" {
+		expected = "Bearer " + authToken
+	}
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if expected != "" {
+			got := r.Header.Get("Authorization")
+			if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+				writeError(w, http.StatusUnauthorized, "AccessDenied", "Invalid or missing bearer token.")
+				return
+			}
+		}
 		serveHTTPStore(w, r, s)
 	})
 	return mux
@@ -118,11 +138,20 @@ func serveHTTPStore(w http.ResponseWriter, r *http.Request, s *Store) {
 		w.WriteHeader(http.StatusOK)
 	case http.MethodDelete:
 		if key == "" {
-			if _, err := os.Stat(s.objectPath(bucket)); err != nil {
+			if !validKey(bucket) {
+				writeError(w, http.StatusBadRequest, "InvalidBucketName", "The specified bucket is not valid.")
+				return
+			}
+			dirPath := s.objectPath(bucket)
+			if _, err := os.Stat(dirPath); err != nil {
 				writeError(w, http.StatusNotFound, "NoSuchBucket", "The specified bucket does not exist.")
 				return
 			}
-			if err := os.RemoveAll(s.objectPath(bucket)); err != nil {
+			if err := os.Remove(dirPath); err != nil {
+				if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+					writeError(w, http.StatusConflict, "BucketNotEmpty", "The bucket you tried to delete is not empty.")
+					return
+				}
 				writeError(w, http.StatusInternalServerError, "InternalError", err.Error())
 				return
 			}

@@ -328,6 +328,7 @@ func main() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer shutdownCancel()
 		srv.Shutdown(shutdownCtx)
+		handler.Close()
 		cancel()
 		t.Close()
 		log.Printf("shutdown complete")

@@ -40,6 +40,7 @@ type Server struct {
 	maxObjectBytes int64
 	access         AccessConfig
 	webhooks       []WebhookConfig
+	webhookDisp    *webhookDispatcher
 }
 
 // New wires the frontend to a tiered store. stateDir hosts transient upload
@@ -57,7 +58,15 @@ func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDi
 		uploads:        us,
 		now:            time.Now,
 		maxObjectBytes: maxObjectBytes,
+		webhookDisp:    newWebhookDispatcher(),
 	}, nil
+}
+
+// Close shuts down background API workers (such as webhook delivery).
+func (s *Server) Close() {
+	if s.webhookDisp != nil {
+		s.webhookDisp.close()
+	}
 }
 
 // errTooLarge is the S3 error for uploads over the configured cap.
@@ -152,15 +161,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		return
 	}
 
-	// Anonymous public-read buckets/prefixes allow GET/HEAD without SigV4.
+	// Anonymous public-read buckets/prefixes allow GET/HEAD without SigV4,
+	// excluding ListMultipartUploads (?uploads).
 	if s.isPublicReadAllowed(r.Method, bucket, key) &&
+		!(key == "" && r.URL.Query().Has("uploads")) &&
 		r.Header.Get("Authorization") == "" &&
 		r.URL.Query().Get("X-Amz-Algorithm") == "" {
 		q := r.URL.Query()
 		if key == "" {
-			s.serveBucket(w, r, requestID, bucket, q)
+			s.serveBucket(w, r, requestID, "", bucket, q)
 		} else {
-			s.serveObject(w, r, requestID, bucket, key, q)
+			s.serveObject(w, r, requestID, "", bucket, key, q)
 		}
 		return
 	}
@@ -188,7 +199,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 	if bucket == "" {
 		switch r.Method {
 		case http.MethodGet:
-			s.handleListBuckets(w, r, requestID)
+			s.handleListBuckets(w, r, requestID, ak)
 		case http.MethodHead:
 			// AWS answers bare HEAD with 200 and no body.
 			w.WriteHeader(http.StatusOK)
@@ -200,10 +211,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 
 	q := r.URL.Query()
 	if key == "" {
-		s.serveBucket(w, r, requestID, bucket, q)
+		s.serveBucket(w, r, requestID, ak, bucket, q)
 		return
 	}
-	s.serveObject(w, r, requestID, bucket, key, q)
+	s.serveObject(w, r, requestID, ak, bucket, key, q)
 }
 
 // parseTarget resolves the target bucket and key from either path-style

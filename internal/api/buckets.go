@@ -32,7 +32,7 @@ type bucketXML struct {
 	CreationDate string `xml:"CreationDate"`
 }
 
-func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, requestID string) {
+func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, requestID, ak string) {
 	buckets, err := s.tier.ListBuckets(r.Context())
 	if err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
@@ -42,6 +42,9 @@ func (s *Server) handleListBuckets(w http.ResponseWriter, r *http.Request, reque
 	res.Xmlns = s3Namespace
 	res.Owner = ownerXML{ID: "s3proxy", DisplayName: "s3proxy"}
 	for _, b := range buckets {
+		if !s.isBucketAllowed(ak, b.Name) {
+			continue
+		}
 		res.Buckets.Bucket = append(res.Buckets.Bucket, bucketXML{
 			Name:         b.Name,
 			CreationDate: b.Created.UTC().Format("2006-01-02T15:04:05.000Z"),
@@ -81,7 +84,7 @@ func subresourceNotImplemented(w http.ResponseWriter, r *http.Request, requestID
 }
 
 // serveBucket dispatches bucket-scoped operations (path is exactly /bucket).
-func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, bucket string, q url.Values) {
+func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, ak, bucket string, q url.Values) {
 	switch r.Method {
 	case http.MethodGet:
 		switch {
@@ -100,13 +103,13 @@ func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, 
 				Status  string   `xml:"Status"`
 			}{Xmlns: s3Namespace, Status: "Suspended"})
 		case q.Has("uploads"):
-			s.handleListMultipartUploads(w, r, requestID, bucket)
+			s.handleListMultipartUploads(w, r, requestID, ak, bucket)
 		case hasUnimplementedSubresource(q):
 			// Unimplemented sub-resources get a clean S3 error instead of
 			// a silent fallthrough to list.
 			subresourceNotImplemented(w, r, requestID)
 		default:
-			s.handleListObjects(w, r, requestID, bucket)
+			s.handleListObjects(w, r, requestID, ak, bucket)
 		}
 	case http.MethodPut:
 		if hasUnimplementedSubresource(q) {
@@ -150,7 +153,7 @@ func (s *Server) serveBucket(w http.ResponseWriter, r *http.Request, requestID, 
 			writeError(w, r, &s3Err{status: http.StatusNotImplemented, code: "NotImplemented", message: "Only POST ?delete is supported on a bucket."}, requestID)
 			return
 		}
-		s.handleDeleteObjects(w, r, requestID, bucket)
+		s.handleDeleteObjects(w, r, requestID, ak, bucket)
 	default:
 		writeError(w, r, &s3Err{status: http.StatusMethodNotAllowed, code: "MethodNotAllowed", message: "The specified method is not allowed against this resource."}, requestID)
 	}

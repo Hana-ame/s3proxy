@@ -195,6 +195,12 @@ type TieredStore struct {
 	// serialized them. startPromote collapses those onto one transfer.
 	promoMu   sync.Mutex
 	promoBusy map[string]bool
+	closed    bool
+
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	bgWG       sync.WaitGroup
+	closeOnce  sync.Once
 }
 
 // SetNow injects a test clock. Not for production use.
@@ -290,30 +296,33 @@ func New(pools []store.Store, cfg Config, statePath string) (*TieredStore, error
 	_, statErr := os.Stat(statePath)
 	needsRebuild := errors.Is(statErr, os.ErrNotExist)
 
-	if err := os.MkdirAll(filepath.Dir(statePath), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(statePath), 0o700); err != nil {
 		return nil, err
 	}
 	db, err := openDB(statePath)
 	if err != nil {
 		return nil, err
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	t := &TieredStore{
-		pools:     make(map[string]store.Store, len(pools)),
-		cfg:       cfg,
-		now:       time.Now,
-		statePath: statePath,
-		db:        db,
-		idx:       make(map[string]*objRow),
-		res:       make(map[string]*resRow),
-		buckets:   make(map[string]time.Time),
-		keyLocks:  lockTable{locks: make(map[string]*lockEntry)},
-		promoBusy: make(map[string]bool),
+		pools:      make(map[string]store.Store, len(pools)),
+		cfg:        cfg,
+		now:        time.Now,
+		statePath:  statePath,
+		db:         db,
+		idx:        make(map[string]*objRow),
+		res:        make(map[string]*resRow),
+		buckets:    make(map[string]time.Time),
+		keyLocks:   lockTable{locks: make(map[string]*lockEntry)},
+		promoBusy:  make(map[string]bool),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
 	}
 	t.autoOn.Store(true) // auto migration starts enabled; control can pause
 	// Ensure the sentinel exists so the watcher can attach to it; existing
 	// file is left untouched (its mtime is the "admin wrote rows" signal).
 	sentinel := statePath + ".ctl"
-	if f, err := os.OpenFile(sentinel, os.O_CREATE, 0o644); err == nil {
+	if f, err := os.OpenFile(sentinel, os.O_CREATE, 0o600); err == nil {
 		f.Close()
 		t.sentinelPath = sentinel
 	} else {
@@ -421,7 +430,7 @@ ON CONFLICT(fk) DO UPDATE SET
 		return `INSERT INTO resources (id, pool, refs, size, etag, last_modified, last_access)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(id) DO UPDATE SET
-  pool=excluded.pool, size=excluded.size, etag=excluded.etag,
+  pool=excluded.pool, refs=excluded.refs, size=excluded.size, etag=excluded.etag,
   last_modified=excluded.last_modified, last_access=excluded.last_access`
 	case "delRes":
 		return `DELETE FROM resources WHERE id = ?`
@@ -1068,7 +1077,17 @@ func (t *TieredStore) reconcileRefs() error {
 	}
 	for id, r := range t.res {
 		want := counts[id]
-		if r.Refs == want || r.Refs < 0 {
+		if r.Refs < 0 {
+			if want > 0 {
+				log.Printf("tier: reconcile refs %s: %d -> %d", shortID(id), r.Refs, want)
+				r.Refs = want
+				if err := t.upsertResLocked(id, r); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if r.Refs == want {
 			continue
 		}
 		log.Printf("tier: reconcile refs %s: %d -> %d", shortID(id), r.Refs, want)
@@ -1206,11 +1225,22 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 		o.ContentType = "application/octet-stream"
 	}
 	t.idx[fk] = o
-	t.buckets[dstBucket] = now
+	firstSeen := false
+	if _, ok := t.buckets[dstBucket]; !ok {
+		t.buckets[dstBucket] = now
+		firstSeen = true
+	}
 	if err := t.upsertObjLocked(fk, o); err != nil {
 		t.mu.Unlock()
 		unlockRes()
 		return Entry{}, err
+	}
+	if firstSeen {
+		if err := t.upBucketLocked(dstBucket, now); err != nil {
+			t.mu.Unlock()
+			unlockRes()
+			return Entry{}, err
+		}
 	}
 	t.mu.Unlock()
 
@@ -1407,12 +1437,16 @@ func (t *TieredStore) getEntry(fk string) (Entry, error) {
 func (t *TieredStore) heal(ctx context.Context, id string) (*resRow, error) {
 	t.mu.Lock()
 	cur, ok := t.res[id]
+	curPool := ""
+	if ok {
+		curPool = cur.Pool
+	}
 	t.mu.Unlock()
 	if !ok {
 		return nil, store.ErrNotFound
 	}
 	for _, p := range t.allPools() {
-		if p.Name() == cur.Pool {
+		if p.Name() == curPool {
 			continue
 		}
 		if _, err := p.Head(ctx, id); err == nil {
@@ -1421,8 +1455,9 @@ func (t *TieredStore) heal(ctx context.Context, id string) (*resRow, error) {
 			if ok {
 				live.Pool = p.Name()
 				err := t.upsertResLocked(id, live)
+				snap := *live
 				t.mu.Unlock()
-				return live, err
+				return &snap, err
 			}
 			t.mu.Unlock()
 		}
@@ -1648,17 +1683,28 @@ func (t *TieredStore) DeleteBucket(ctx context.Context, bucket string) error {
 	return err
 }
 
-// Close releases every pool and the index database.
+// Close stops all background goroutines (migration loop, control watcher,
+// temp cleaners, and in-flight promotions) before closing the database and pools.
 func (t *TieredStore) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.db != nil {
-		t.db.Close()
-		t.db = nil
-	}
-	for _, p := range t.allPools() {
-		p.Close()
-	}
+	t.closeOnce.Do(func() {
+		t.promoMu.Lock()
+		t.closed = true
+		t.promoMu.Unlock()
+		if t.stopCancel != nil {
+			t.stopCancel()
+		}
+		t.bgWG.Wait()
+
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.db != nil {
+			t.db.Close()
+			t.db = nil
+		}
+		for _, p := range t.allPools() {
+			p.Close()
+		}
+	})
 	return nil
 }
 
@@ -1667,6 +1713,20 @@ func (t *TieredStore) Close() error {
 
 // Run drives the migration loop until ctx is cancelled.
 func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
+	t.promoMu.Lock()
+	if t.closed {
+		t.promoMu.Unlock()
+		return
+	}
+	t.bgWG.Add(1)
+	t.promoMu.Unlock()
+	defer t.bgWG.Done()
+
+	runCtx, runCancel := context.WithCancel(t.stopCtx)
+	defer runCancel()
+	stopBridge := context.AfterFunc(ctx, runCancel)
+	defer stopBridge()
+
 	// Pool temp cleanup, best-effort, on EVERY pool that implements it
 	// (hot + colds; MemStore has no sweep). Both backends implement
 	// RemoveStaleTemps: local sweeps its disk, s3store lists+deletes the
@@ -1701,12 +1761,14 @@ func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
 		}
 	}
 	if len(sweepers) > 0 {
+		t.bgWG.Add(1)
 		go func() {
+			defer t.bgWG.Done()
 			ticker := time.NewTicker(interval)
 			defer ticker.Stop()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
 				case <-ticker.C:
 					for i, s := range sweepers {
@@ -1721,14 +1783,18 @@ func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
 	// Poller runs on its own goroutine — it is an endless loop and must
 	// not block the migration loop below (a synchronous call here froze
 	// RunOnce forever, caught by the auto-pause test).
-	go t.pollControl(ctx)
+	t.bgWG.Add(1)
+	go func() {
+		defer t.bgWG.Done()
+		t.pollControl(runCtx)
+	}()
 	ticks := time.NewTicker(interval)
 	defer ticks.Stop()
 	// Log the pause state once per transition, not every tick.
 	pausedLogged := false
 	for {
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		case <-ticks.C:
 			if !t.autoOn.Load() {
@@ -1970,12 +2036,16 @@ func (t *TieredStore) execCommand(ctx context.Context, verb, arg string) error {
 	case "migrate":
 		t.mu.Lock()
 		r, ok := t.res[id]
+		curPool := ""
+		if ok {
+			curPool = r.Pool
+		}
 		t.mu.Unlock()
 		if !ok {
 			return store.ErrNotFound
 		}
-		if r.Pool != t.cfg.Hot {
-			return fmt.Errorf("resource already in cold pool %q", r.Pool)
+		if curPool != t.cfg.Hot {
+			return fmt.Errorf("resource already in cold pool %q", curPool)
 		}
 		target := t.nextCold()
 		if target == nil {
@@ -1987,16 +2057,20 @@ func (t *TieredStore) execCommand(ctx context.Context, verb, arg string) error {
 	case "promote":
 		t.mu.Lock()
 		r, ok := t.res[id]
+		curPool := ""
+		if ok {
+			curPool = r.Pool
+		}
 		t.mu.Unlock()
 		if !ok {
 			return store.ErrNotFound
 		}
-		if r.Pool == t.cfg.Hot {
+		if curPool == t.cfg.Hot {
 			return fmt.Errorf("resource already in hot pool")
 		}
-		from, ok := t.pools[r.Pool]
+		from, ok := t.pools[curPool]
 		if !ok {
-			return fmt.Errorf("pool %q no longer configured", r.Pool)
+			return fmt.Errorf("pool %q no longer configured", curPool)
 		}
 		return t.transfer(ctx, id, from, t.hot())
 	default:
@@ -2031,9 +2105,12 @@ const runOnceTimeout = 10 * time.Minute
 // oldest-accessed first. Policy knobs come from the control overrides when
 // present, else from Config (control rows are deleted to revert).
 func (t *TieredStore) RunOnce() {
-	// Bound the whole pass: a stuck cold pool must not freeze the
-	// migration loop forever (see runOnceTimeout).
-	ctx, cancel := context.WithTimeout(context.Background(), runOnceTimeout)
+	// Bound the whole pass and honor store shutdown.
+	baseCtx := t.stopCtx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, runOnceTimeout)
 	defer cancel()
 
 	// Reclaim bytes whose refcount reached 0 without a sweep (crash
@@ -2067,6 +2144,7 @@ func (t *TieredStore) RunOnce() {
 		r := t.res[id]
 		if coldAfter > 0 && now.Sub(r.LastAccess) >= coldAfter {
 			idle[id] = true
+			hotBytes -= r.Size
 		}
 	}
 	quota := make(map[string]bool)
@@ -2134,19 +2212,25 @@ func (t *TieredStore) nextCold() store.Store {
 // failure) promote clears the mark, so the next read retries.
 func (t *TieredStore) startPromote(ctx context.Context, id string) {
 	t.promoMu.Lock()
-	if t.promoBusy[id] {
+	if t.closed || t.promoBusy[id] {
 		t.promoMu.Unlock()
 		return
 	}
 	t.promoBusy[id] = true
+	t.bgWG.Add(1)
 	t.promoMu.Unlock()
+	promCtx := t.stopCtx
+	if promCtx == nil {
+		promCtx = ctx
+	}
 	go func() {
+		defer t.bgWG.Done()
 		defer func() {
 			t.promoMu.Lock()
 			delete(t.promoBusy, id)
 			t.promoMu.Unlock()
 		}()
-		t.promote(ctx, id)
+		t.promote(promCtx, id)
 	}()
 }
 
@@ -2158,16 +2242,20 @@ func (t *TieredStore) startPromote(ctx context.Context, id string) {
 func (t *TieredStore) promote(ctx context.Context, id string) {
 	t.mu.Lock()
 	r, ok := t.res[id]
+	curPool := ""
+	if ok {
+		curPool = r.Pool
+	}
 	t.mu.Unlock()
-	if !ok || r.Pool == t.cfg.Hot {
+	if !ok || curPool == t.cfg.Hot {
 		return
 	}
-	from, ok := t.pools[r.Pool]
+	from, ok := t.pools[curPool]
 	if !ok {
 		// The row points at a pool the config no longer has; nothing to
 		// move from. heal on the next read will repoint it. Discovery
 		// background: 2026-08 review — a nil from here panicked transfer.
-		log.Printf("tier: promote %s: pool %q no longer configured", shortID(id), r.Pool)
+		log.Printf("tier: promote %s: pool %q no longer configured", shortID(id), curPool)
 		return
 	}
 	if err := t.transfer(ctx, id, from, t.hot()); err != nil {
@@ -2194,8 +2282,14 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 
 	t.mu.Lock()
 	r, ok := t.res[id]
+	curPool := ""
+	origETag := ""
+	if ok {
+		curPool = r.Pool
+		origETag = r.ETag
+	}
 	t.mu.Unlock()
-	if !ok || r.Pool != from.Name() {
+	if !ok || curPool != from.Name() {
 		return nil // gone or already moved
 	}
 
@@ -2207,7 +2301,14 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 		return err
 	}
 	defer res.Body.Close()
-	info, err := to.Put(ctx, id, res.Body, res.Info.Size, res.Info.ContentType, store.PutOptions{StorageClass: res.Info.StorageClass})
+	etagOpt := origETag
+	if etagOpt == "" {
+		etagOpt = res.Info.ETag
+	}
+	info, err := to.Put(ctx, id, res.Body, res.Info.Size, res.Info.ContentType, store.PutOptions{
+		ETag:         etagOpt,
+		StorageClass: res.Info.StorageClass,
+	})
 	if err != nil {
 		return err
 	}
@@ -2250,9 +2351,10 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 		// the resource dies; a busy store leaked a copy per race.
 		// Exception: if the row already points at `to`, our copy IS (or
 		// overwrote) the live copy — deleting it would be data loss.
+		curPool := cur.Pool
 		toName := to.Name()
 		t.mu.Unlock()
-		if cur.Pool != toName {
+		if curPool != toName {
 			if err := to.Delete(ctx, id); err != nil && !errors.Is(err, store.ErrNotFound) {
 				log.Printf("tier: transfer %s: cleanup stray copy at %s: %v", shortID(id), toName, err)
 			}
@@ -2263,7 +2365,7 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 	if info.Size > 0 {
 		cur.Size = info.Size
 	}
-	if info.ETag != "" {
+	if cur.ETag == "" && info.ETag != "" {
 		cur.ETag = info.ETag
 	}
 	err = t.upsertResLocked(id, cur)

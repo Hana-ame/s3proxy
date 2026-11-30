@@ -4,7 +4,6 @@ package api
 // (Code/Message/Resource/Bucket/Key/RequestId).
 
 import (
-	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -21,6 +20,10 @@ type s3Err struct {
 	message string
 	bucket  string
 	key     string
+}
+
+func (e *s3Err) Error() string {
+	return e.code + ": " + e.message
 }
 
 // notFoundKey / notFoundBucket are the two most common error templates.
@@ -44,23 +47,21 @@ type errorXML struct {
 
 // writeError renders an S3 error response.
 func writeError(w http.ResponseWriter, r *http.Request, e *s3Err, requestID string) {
+	msg := e.message
 	// Only 5xx is logged here: it means this server broke (storage or
-	// index faults), so each occurrence deserves a line with the S3 code
-	// and internal message — which the client-visible body also carries,
-	// but requests may be retried/logged elsewhere and the server log
-	// must stand alone. Ordinary 4xx semantics (NoSuchKey, 403 …) stay
-	// silent here; the per-request access log already records their
-	// status, and auth rejections get a dedicated line.
+	// index faults). Hide raw internal error details from clients on 5xx
+	// responses while preserving them in server logs.
 	if e.status >= 500 {
 		log.Printf("api: error %d %s %s: %s: %s rid=%s",
 			e.status, r.Method, r.URL.RequestURI(), e.code, e.message, requestID)
+		msg = "We encountered an internal error. Please try again."
 	}
 	res := errorXML{
 		Code:      e.code,
-		Message:   xmlEscape(e.message),
+		Message:   msg,
 		Resource:  r.URL.Path,
-		Bucket:    xmlEscape(e.bucket),
-		Key:       xmlEscape(e.key),
+		Bucket:    e.bucket,
+		Key:       e.key,
 		RequestID: requestID,
 	}
 	w.Header().Set("Content-Type", "application/xml")
@@ -81,15 +82,6 @@ func writeXML(w http.ResponseWriter, status int, requestID string, v any) {
 	enc := xml.NewEncoder(w)
 	enc.Indent("", "  ")
 	enc.Encode(v)
-}
-
-func xmlEscape(s string) string {
-	var b bytes.Buffer
-	// xml.EscapeText also escapes quotes to &quot;, which S3 does not do in
-	// message text; it is safe enough for client-side parsing and matches
-	// MinIO behavior.
-	xml.EscapeText(&b, []byte(s))
-	return b.String()
 }
 
 func fmtErr(f string, a ...any) *s3Err {

@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"s3proxy/internal/store"
@@ -57,6 +58,13 @@ type uploadMeta struct {
 // after 24h, so the same bound applies here.
 const staleUploadTTL = 24 * time.Hour
 
+const (
+	// maxInFlightUploads bounds concurrent multipart upload manifests on disk.
+	maxInFlightUploads = 1024
+	// maxTotalStagedBytes bounds total staged multipart bytes across all uploads.
+	maxTotalStagedBytes int64 = 10 << 30 // 10 GiB
+)
+
 // uploadStore owns the on-disk staging area for in-flight uploads.
 type uploadStore struct {
 	root string // <stateDir>/uploads
@@ -64,7 +72,10 @@ type uploadStore struct {
 	mu    sync.Mutex
 	locks uploadLockTable // per-upload lock, so parallel part uploads of one upload serialize on the manifest only
 
-	lastCleanup time.Time // throttle: cleanupStale runs at most once per cleanupMinInterval
+	lastCleanup    time.Time // throttle: cleanupStale runs at most once per cleanupMinInterval
+	maxUploads     int
+	maxStagedBytes int64
+	stagedBytes    atomic.Int64
 }
 
 // uploadLockTable is a refcounted mutex table (the same design as the tier
@@ -123,7 +134,63 @@ func newUploadStore(stateDir string) (*uploadStore, error) {
 	if err := os.MkdirAll(filepath.Join(root, "parts"), 0o755); err != nil {
 		return nil, err
 	}
-	return &uploadStore{root: root, locks: uploadLockTable{locks: make(map[string]*uploadLockEntry)}}, nil
+	us := &uploadStore{
+		root:           root,
+		locks:          uploadLockTable{locks: make(map[string]*uploadLockEntry)},
+		maxUploads:     maxInFlightUploads,
+		maxStagedBytes: maxTotalStagedBytes,
+	}
+	// Initialize stagedBytes from any surviving staged parts on disk.
+	var total int64
+	_ = filepath.WalkDir(filepath.Join(root, "parts"), func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	us.stagedBytes.Store(total)
+	return us, nil
+}
+
+func (u *uploadStore) activeUploadCount() int {
+	entries, err := os.ReadDir(u.root)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			count++
+		}
+	}
+	return count
+}
+
+func (u *uploadStore) adjustStagedBytes(delta int64) {
+	if delta == 0 {
+		return
+	}
+	for {
+		cur := u.stagedBytes.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if u.stagedBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+func sumPartsSize(m *uploadMeta) int64 {
+	var total int64
+	for _, p := range m.Parts {
+		total += p.Size
+	}
+	return total
 }
 
 // cleanupStale removes uploads older than staleUploadTTL together with
@@ -170,8 +237,10 @@ func (u *uploadStore) cleanupStale(now time.Time) {
 		}
 		if now.Sub(m.Initiated) >= staleUploadTTL {
 			// Remove dir first (cheap failure) then the manifest itself.
+			sz := sumPartsSize(m)
 			os.RemoveAll(u.partDir(id))
 			os.Remove(u.manifestPath(id))
+			u.adjustStagedBytes(-sz)
 		}
 		unlock()
 	}
@@ -270,6 +339,14 @@ type initiateResult struct {
 // handleCreateMultipartUpload: POST /bucket/key?uploads
 func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Request, requestID, bucket, key string) {
 	s.uploads.cleanupStale(time.Now())
+	if s.uploads.maxUploads > 0 && s.uploads.activeUploadCount() >= s.uploads.maxUploads {
+		writeError(w, r, &s3Err{
+			status:  http.StatusServiceUnavailable,
+			code:    "ServiceUnavailable",
+			message: "Too many in-flight multipart uploads.",
+		}, requestID)
+		return
+	}
 	id := newUploadID()
 	m := &uploadMeta{
 		UploadID:     id,
@@ -294,7 +371,7 @@ func (s *Server) handleCreateMultipartUpload(w http.ResponseWriter, r *http.Requ
 }
 
 // handleUploadPart: PUT /bucket/key?partNumber=N&uploadId=ID
-func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, requestID, bucket, key string, q url.Values) {
+func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, requestID, ak, bucket, key string, q url.Values) {
 	s.uploads.cleanupStale(time.Now())
 	uploadID := q.Get("uploadId")
 	partStr := q.Get("partNumber")
@@ -303,17 +380,18 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPart", message: "One or more of the specified parts could not be found."}, requestID)
 		return
 	}
+
+	// Validate the upload exists and belongs to bucket/key under a short lock;
+	// release before performing network/disk streaming I/O so parallel part
+	// uploads of the same uploadId do not serialize on network transfers.
 	unlock := s.uploads.lock(uploadID)
-	defer unlock()
 	m, err := s.uploads.load(uploadID)
-	if err != nil {
+	if err != nil || m.Bucket != bucket || m.Key != key {
+		unlock()
 		writeError(w, r, &s3Err{status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified multipart upload does not exist."}, requestID)
 		return
 	}
-	if m.Bucket != bucket || m.Key != key {
-		writeError(w, r, &s3Err{status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified multipart upload does not exist."}, requestID)
-		return
-	}
+	unlock()
 
 	// Ranged copy (UploadPartCopy) reuses this path with the source in the
 	// headers instead of the body. The source body is closed on return:
@@ -322,8 +400,13 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 	// UploadPartCopy.
 	var body io.Reader = r.Body
 	if src := r.Header.Get("x-amz-copy-source"); src != "" {
-		srcBody, copyErr := s.copySourceReader(r, src)
+		srcBody, copyErr := s.copySourceReader(r, ak, src)
 		if copyErr != nil {
+			var se *s3Err
+			if errors.As(copyErr, &se) {
+				writeError(w, r, se, requestID)
+				return
+			}
 			writeError(w, r, fmtErr("%v", copyErr), requestID)
 			return
 		}
@@ -344,27 +427,48 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 			writeError(w, r, cerr, requestID)
 			return
 		}
-		body = s.limitReader(r.Body)
+		verified, _, serr := wrapPayloadSHA256(r, r.Body)
+		if serr != nil {
+			writeError(w, r, serr, requestID)
+			return
+		}
+		body = s.limitReader(verified)
+	}
+
+	if s.uploads.maxStagedBytes > 0 && s.uploads.stagedBytes.Load() >= s.uploads.maxStagedBytes {
+		writeError(w, r, &s3Err{
+			status:  http.StatusServiceUnavailable,
+			code:    "ServiceUnavailable",
+			message: "Multipart staging quota exceeded.",
+		}, requestID)
+		return
 	}
 
 	h := md5.New()
 	tee := &hashTee{r: body, h: h}
-	partPath := filepath.Join(s.uploads.partDir(uploadID), strconv.Itoa(partNum)+".bin")
-	if err := os.MkdirAll(filepath.Dir(partPath), 0o755); err != nil {
+	partDir := s.uploads.partDir(uploadID)
+	partPath := filepath.Join(partDir, strconv.Itoa(partNum)+".bin")
+	if err := os.MkdirAll(partDir, 0o755); err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
-	// Write via temp file so a failed part never leaves a visible part.
-	tmp := partPath + ".tmp"
-	f, err := os.Create(tmp)
+	// Write via a unique temp file so concurrent retries of the same part
+	// number never clobber each other while streaming without the upload lock.
+	f, err := os.CreateTemp(partDir, fmt.Sprintf("%d.*.tmp", partNum))
 	if err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
+	tmp := f.Name()
 	n, err := io.Copy(f, tee)
 	cerr := f.Close()
 	if err != nil {
 		os.Remove(tmp)
+		var shaErr errSHA256Mismatch
+		if errors.As(err, &shaErr) {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "XAmzContentSHA256Mismatch", message: "The provided 'x-amz-content-sha256' header does not match what was computed."}, requestID)
+			return
+		}
 		var cm *checksumMismatch
 		if errors.As(err, &cm) {
 			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The " + strings.ToUpper(cm.algo) + " you specified did not match what we received."}, requestID)
@@ -392,7 +496,8 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 	// would later fail with "staged part lost". Discovery background:
 	// 2026-08 review — the digest check ran after os.Rename and removed
 	// partPath on failure.
-	etag := `"` + hex.EncodeToString(h.Sum(nil)) + `"`
+	sumBytes := h.Sum(nil)
+	etag := `"` + hex.EncodeToString(sumBytes) + `"`
 	if raw := r.Header.Get("Content-MD5"); raw != "" {
 		// Content-MD5 is base64 of the 16-byte digest (RFC 1864), same as
 		// the plain-PUT path. Discovery background: the old code compared
@@ -413,6 +518,37 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 			return
 		}
 	}
+
+	// Re-acquire upload lock solely for the fast manifest commit & rename.
+	unlock = s.uploads.lock(uploadID)
+	defer unlock()
+	m, err = s.uploads.load(uploadID)
+	if err != nil || m.Bucket != bucket || m.Key != key {
+		os.Remove(tmp)
+		writeError(w, r, &s3Err{status: http.StatusNotFound, code: "NoSuchUpload", message: "The specified multipart upload does not exist."}, requestID)
+		return
+	}
+
+	var oldSize int64
+	replaced := false
+	for i := range m.Parts {
+		if m.Parts[i].PartNumber == partNum {
+			oldSize = m.Parts[i].Size
+			replaced = true
+			break
+		}
+	}
+	delta := n - oldSize
+	if s.uploads.maxStagedBytes > 0 && delta > 0 && s.uploads.stagedBytes.Load()+delta > s.uploads.maxStagedBytes {
+		os.Remove(tmp)
+		writeError(w, r, &s3Err{
+			status:  http.StatusServiceUnavailable,
+			code:    "ServiceUnavailable",
+			message: "Multipart staging quota exceeded.",
+		}, requestID)
+		return
+	}
+
 	// The part is now verified; commit it into the visible name.
 	if err := os.Rename(tmp, partPath); err != nil {
 		os.Remove(tmp)
@@ -420,22 +556,22 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 		return
 	}
 	// Replace-or-insert this part number in the manifest.
-	replaced := false
-	for i := range m.Parts {
-		if m.Parts[i].PartNumber == partNum {
-			m.Parts[i].Size = n
-			m.Parts[i].MD5 = h.Sum(nil)
-			replaced = true
-			break
+	if replaced {
+		for i := range m.Parts {
+			if m.Parts[i].PartNumber == partNum {
+				m.Parts[i].Size = n
+				m.Parts[i].MD5 = sumBytes
+				break
+			}
 		}
-	}
-	if !replaced {
-		m.Parts = append(m.Parts, partMeta{PartNumber: partNum, Size: n, MD5: h.Sum(nil)})
+	} else {
+		m.Parts = append(m.Parts, partMeta{PartNumber: partNum, Size: n, MD5: sumBytes})
 	}
 	if err := s.uploads.save(m); err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
+	s.uploads.adjustStagedBytes(delta)
 	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
 }
@@ -443,10 +579,13 @@ func (s *Server) handleUploadPart(w http.ResponseWriter, r *http.Request, reques
 // copySourceReader builds a reader over the x-amz-copy-source object,
 // honoring x-amz-copy-source-range for partial part copies. The caller
 // must Close the returned body.
-func (s *Server) copySourceReader(r *http.Request, src string) (io.ReadCloser, error) {
+func (s *Server) copySourceReader(r *http.Request, ak, src string) (io.ReadCloser, error) {
 	srcBucket, srcKey, ok := parseCopySource(src)
 	if !ok {
-		return nil, errors.New("invalid copy source")
+		return nil, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "Invalid copy source."}
+	}
+	if perr := s.checkCredPolicy(ak, http.MethodGet, srcBucket, srcKey); perr != nil {
+		return nil, perr
 	}
 	rng := store.Range{Start: 0, End: -1}
 	if cr := r.Header.Get("x-amz-copy-source-range"); cr != "" {
@@ -578,7 +717,7 @@ type listUploadsResult struct {
 }
 
 // handleListMultipartUploads: GET /bucket?uploads
-func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, requestID, bucket string) {
+func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Request, requestID, ak, bucket string) {
 	metas, err := s.uploads.listMetas()
 	if err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
@@ -591,6 +730,9 @@ func (s *Server) handleListMultipartUploads(w http.ResponseWriter, r *http.Reque
 		// state dir leaked into the response, so one tenant's uploads
 		// showed up in another bucket's listing.
 		if m.Bucket != bucket {
+			continue
+		}
+		if !s.isObjectKeyAllowed(ak, bucket, m.Key) {
 			continue
 		}
 		out.Upload = append(out.Upload, struct {
@@ -628,6 +770,49 @@ type completeResult struct {
 	ETag     string   `xml:"ETag"`
 }
 
+// lazyPartReader streams a sequence of part files opening at most one file
+// descriptor at a time and closing each part immediately upon reaching EOF.
+type lazyPartReader struct {
+	paths []string
+	idx   int
+	cur   *os.File
+}
+
+func (l *lazyPartReader) Read(p []byte) (int, error) {
+	for {
+		if l.cur == nil {
+			if l.idx >= len(l.paths) {
+				return 0, io.EOF
+			}
+			f, err := os.Open(l.paths[l.idx])
+			if err != nil {
+				return 0, err
+			}
+			l.cur = f
+			l.idx++
+		}
+		n, err := l.cur.Read(p)
+		if err == io.EOF {
+			_ = l.cur.Close()
+			l.cur = nil
+			if n > 0 {
+				return n, nil
+			}
+			continue
+		}
+		return n, err
+	}
+}
+
+func (l *lazyPartReader) Close() error {
+	if l.cur != nil {
+		err := l.cur.Close()
+		l.cur = nil
+		return err
+	}
+	return nil
+}
+
 // handleCompleteMultipart: POST /bucket/key?uploadId=ID
 func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request, requestID, bucket, key string, q url.Values) {
 	uploadID := q.Get("uploadId")
@@ -655,8 +840,8 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	// Validate: parts must cover 1..N contiguously and their etags must
-	// match what we staged (S3 rejects mismatches with InvalidPart).
+	// Validate: parts must be in strictly ascending PartNumber order (S3
+	// allows gaps such as 1, 3, 5) and their etags must match what we staged.
 	byNum := make(map[int]partMeta, len(m.Parts))
 	for _, p := range m.Parts {
 		byNum[p.PartNumber] = p
@@ -666,8 +851,12 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 	h := md5.New()
 	prev := 0
 	for _, reqPart := range req.Parts {
+		if reqPart.PartNumber <= prev {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPartOrder", message: "The list of parts was not in ascending order. Parts must be ordered by part number."}, requestID)
+			return
+		}
 		p, ok := byNum[reqPart.PartNumber]
-		if !ok || reqPart.PartNumber != prev+1 {
+		if !ok {
 			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPart", message: "One or more of the specified parts could not be found. The part might not have been uploaded."}, requestID)
 			return
 		}
@@ -698,31 +887,25 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 		m.ContentType = "application/octet-stream"
 	}
 
-	// Stream the staged part files through the tiered store in order.
-	readers := make([]io.Reader, 0, len(ordered))
-	closers := make([]io.Closer, 0, len(ordered))
+	// Verify staged part files exist without opening all descriptors at once.
+	partPaths := make([]string, 0, len(ordered))
 	for _, p := range ordered {
-		f, err := os.Open(filepath.Join(s.uploads.partDir(uploadID), strconv.Itoa(p.PartNumber)+".bin"))
-		if err != nil {
-			for _, c := range closers {
-				c.Close()
-			}
+		pp := filepath.Join(s.uploads.partDir(uploadID), strconv.Itoa(p.PartNumber)+".bin")
+		if _, err := os.Stat(pp); err != nil {
 			writeError(w, r, &s3Err{status: http.StatusInternalServerError, code: "InternalError", message: "staged part lost"}, requestID)
 			return
 		}
-		readers = append(readers, f)
-		closers = append(closers, f)
+		partPaths = append(partPaths, pp)
 	}
-	stream := io.MultiReader(readers...)
+	stream := &lazyPartReader{paths: partPaths}
+	defer stream.Close()
 	e, err := s.tier.PutObject(r.Context(), bucket, key, stream, sum, tier.PutOpts{
 		ContentType:  m.ContentType,
 		Metadata:     m.Metadata,
 		StorageClass: m.StorageClass,
 		ETag:         `"` + composite + `"`,
 	})
-	for _, c := range closers {
-		c.Close()
-	}
+	_ = stream.Close()
 	if err != nil {
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
@@ -730,8 +913,10 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 
 	// Consume the upload state; a crash before this leaves a stale upload
 	// that Abort cleanup picks up later (acceptable leak).
+	stagedTotal := sumPartsSize(m)
 	os.RemoveAll(s.uploads.partDir(uploadID))
 	os.Remove(s.uploads.manifestPath(uploadID))
+	s.uploads.adjustStagedBytes(-stagedTotal)
 	if e.ETag == "" {
 		e.ETag = `"` + composite + `"`
 	}
@@ -741,15 +926,19 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 	})
 }
 
-// abort removes the staged state of an upload, idempotently. A missing
-// upload is an error (NoSuchUpload) so the api layer can report it.
-func (u *uploadStore) abort(uploadID string) error {
+// abort removes the staged state of an upload after verifying bucket/key
+// ownership. A missing or mismatched upload returns store.ErrNotFound so the
+// api layer reports NoSuchUpload.
+func (u *uploadStore) abort(bucket, key, uploadID string) error {
 	unlock := u.lock(uploadID)
 	defer unlock()
-	if _, err := u.load(uploadID); err != nil {
+	m, err := u.load(uploadID)
+	if err != nil || m.Bucket != bucket || m.Key != key {
 		return store.ErrNotFound
 	}
+	stagedTotal := sumPartsSize(m)
 	os.RemoveAll(u.partDir(uploadID))
 	os.Remove(u.manifestPath(uploadID))
+	u.adjustStagedBytes(-stagedTotal)
 	return nil
 }
