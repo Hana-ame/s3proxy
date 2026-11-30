@@ -388,6 +388,29 @@ func (l *limitErrReader) Read(p []byte) (int, error) {
 // old code verified the hash AFTER the write and then deleted the whole
 // object, so a failed overwrite lost the previous object too.
 func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, requestID, bucket, key string) {
+	// Conditional PUT (optimistic locking): If-None-Match: * prevents overwriting existing keys;
+	// If-Match: "<etag>" requires the current object's ETag to match before overwriting.
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == "*" {
+		if _, err := s.tier.HeadObject(r.Context(), bucket, key); err == nil {
+			writeError(w, r, &s3Err{
+				status:  http.StatusPreconditionFailed,
+				code:    "PreconditionFailed",
+				message: "At least one of the pre-conditions you specified did not hold (If-None-Match: *).",
+			}, requestID)
+			return
+		}
+	}
+	if im := strings.TrimSpace(r.Header.Get("If-Match")); im != "" {
+		existing, err := s.tier.HeadObject(r.Context(), bucket, key)
+		if err != nil || !etagMatches(im, existing.ETag) {
+			writeError(w, r, &s3Err{
+				status:  http.StatusPreconditionFailed,
+				code:    "PreconditionFailed",
+				message: "At least one of the pre-conditions you specified did not hold (If-Match).",
+			}, requestID)
+			return
+		}
+	}
 	var md5Hex string
 	if raw := r.Header.Get("Content-MD5"); raw != "" {
 		// Content-MD5 is base64 of the 16-byte digest; the tier layer
@@ -451,6 +474,7 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
+	s.emitObjectEvent("s3:ObjectCreated:Put", bucket, key, e.ETag, e.Size)
 	w.Header().Set("ETag", e.ETag)
 	w.WriteHeader(http.StatusOK)
 }
@@ -541,6 +565,7 @@ func (s *Server) handleCopyObject(w http.ResponseWriter, r *http.Request, reques
 	copyRes.Xmlns = s3Namespace
 	copyRes.ETag = e.ETag
 	copyRes.LastModified = e.LastModified.UTC().Format(time.RFC3339)
+	s.emitObjectEvent("s3:ObjectCreated:Copy", bucket, key, e.ETag, e.Size)
 	writeXML(w, http.StatusOK, requestID, copyRes)
 }
 

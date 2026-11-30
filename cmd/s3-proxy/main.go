@@ -33,8 +33,10 @@ import (
 )
 
 type cred struct {
-	AK string `json:"ak"`
-	SK string `json:"sk"`
+	AK              string   `json:"ak"`
+	SK              string   `json:"sk"`
+	ReadOnly        bool     `json:"read_only,omitempty"`
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
 }
 
 type duration struct{ time.Duration }
@@ -90,7 +92,10 @@ type config struct {
 	// MaxObjectBytes caps single-object size (0 = unlimited). Objects that
 	// can never migrate to a cold pool over size-capped links would sit in
 	// the hot quota forever; refusing the write beats stuck resources.
-	MaxObjectBytes int64 `json:"max_object_bytes"`
+	MaxObjectBytes     int64               `json:"max_object_bytes"`
+	PublicReadBuckets  []string            `json:"public_read_buckets,omitempty"`
+	PublicReadPrefixes []string            `json:"public_read_prefixes,omitempty"`
+	Webhooks           []api.WebhookConfig `json:"webhooks,omitempty"`
 }
 
 func loadConfig(path string) (config, error) {
@@ -248,9 +253,16 @@ func main() {
 	}
 
 	creds := make(map[string]string, len(cfg.ClientCreds))
+	credPolicies := make(map[string]api.CredPolicy, len(cfg.ClientCreds))
 	for _, k := range cfg.ClientCreds {
 		if k.AK != "" && k.SK != "" {
 			creds[k.AK] = k.SK
+			if k.ReadOnly || len(k.AllowedPrefixes) > 0 {
+				credPolicies[k.AK] = api.CredPolicy{
+					ReadOnly:        k.ReadOnly,
+					AllowedPrefixes: k.AllowedPrefixes,
+				}
+			}
 		}
 	}
 
@@ -274,6 +286,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	handler.SetAccessConfig(api.AccessConfig{
+		CredPolicies:       credPolicies,
+		PublicReadBuckets:  cfg.PublicReadBuckets,
+		PublicReadPrefixes: cfg.PublicReadPrefixes,
+	})
+	handler.SetWebhooks(cfg.Webhooks)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

@@ -735,6 +735,7 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 	if e.ETag == "" {
 		e.ETag = `"` + composite + `"`
 	}
+	s.emitObjectEvent("s3:ObjectCreated:CompleteMultipartUpload", bucket, key, entry.ETag, entry.Size)
 	writeXML(w, http.StatusOK, requestID, completeResult{
 		Xmlns: s3Namespace, Location: requestLocation(r, bucket, key), Bucket: bucket, Key: key, ETag: e.ETag,
 	})

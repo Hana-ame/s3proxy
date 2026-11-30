@@ -38,6 +38,8 @@ type Server struct {
 	// failure mode, so the limit is enforced per object AND per part AND
 	// on multipart complete (assembled total).
 	maxObjectBytes int64
+	access         AccessConfig
+	webhooks       []WebhookConfig
 }
 
 // New wires the frontend to a tiered store. stateDir hosts transient upload
@@ -123,6 +125,16 @@ func (w *statusWriter) Flush() {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string) {
 	// CORS preflight is answered before auth: browsers probing presigned
 	// URLs send OPTIONS without credentials.
+	// Unauthenticated health probe for Docker / load balancers (no secrets or data exposed).
+	if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy"}`))
+		}
+		return
+	}
+
 	if r.Method == http.MethodOptions {
 		s.handleCORS(w, r, requestID)
 		return
@@ -134,13 +146,28 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		return
 	}
 
-	// Authentication is required for everything except CORS preflight.
-	if _, ok := verifySigV4(r, s.creds, s.now()); !ok {
-		// Auth rejections are security-relevant: log the access key the
-		// client *claims* (parsed from its Credential element) so an
-		// operator can tell unknown keys apart from bad signatures made
-		// with a valid key id. The client only ever sees the generic 403
-		// body, so this line is the sole server-side evidence.
+	// Presigned browser POST carries its SigV4 policy & signature inside multipart form fields.
+	if isPresignedPostRequest(r, bucket, key) {
+		s.handlePresignedPost(w, r, requestID, bucket)
+		return
+	}
+
+	// Anonymous public-read buckets/prefixes allow GET/HEAD without SigV4.
+	if s.isPublicReadAllowed(r.Method, bucket, key) &&
+		r.Header.Get("Authorization") == "" &&
+		r.URL.Query().Get("X-Amz-Algorithm") == "" {
+		q := r.URL.Query()
+		if key == "" {
+			s.serveBucket(w, r, requestID, bucket, q)
+		} else {
+			s.serveObject(w, r, requestID, bucket, key, q)
+		}
+		return
+	}
+
+	// Authentication is required for everything else.
+	ak, ok := verifySigV4(r, s.creds, s.now())
+	if !ok {
 		log.Printf("api: auth rejected %s %s ak=%q ip=%s rid=%s",
 			r.Method, r.URL.RequestURI(), claimedAK(r), hostOnly(r.RemoteAddr), requestID)
 		writeError(w, r, &s3Err{
@@ -148,6 +175,12 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 			code:    "SignatureDoesNotMatch",
 			message: "The request signature we calculated does not match the signature you provided. Check your key and signing method.",
 		}, requestID)
+		return
+	}
+
+	// Multi-tenant / prefix-level credential authorization.
+	if perr := s.checkCredPolicy(ak, r.Method, bucket, key); perr != nil {
+		writeError(w, r, perr, requestID)
 		return
 	}
 
