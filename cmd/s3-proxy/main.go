@@ -281,6 +281,9 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go t.Run(ctx, cfg.Tiering.ScanInterval.Duration)
+	if err := t.StartAdminUDS(ctx, filepath.Join(cfg.StateDir, "admin.sock")); err != nil {
+		log.Printf("warning: failed to start admin UDS: %v", err)
+	}
 
 	handler, err := api.New(t, creds, cfg.Region, cfg.BaseHost, cfg.StateDir, cfg.MaxObjectBytes)
 	if err != nil {

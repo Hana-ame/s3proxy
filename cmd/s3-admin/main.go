@@ -46,6 +46,9 @@ func main() {
 	}
 	dbPath, cmd := os.Args[1], os.Args[2]
 	rest := os.Args[3:]
+	if tryHandleViaUDS(dbPath, cmd, rest) {
+		return
+	}
 
 	db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(5000)")
 	if err != nil {

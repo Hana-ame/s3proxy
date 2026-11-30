@@ -161,7 +161,7 @@ type TieredStore struct {
 	statePath    string
 	sentinelPath string // statePath + ".ctl": touch = external control input
 	db           *sql.DB
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	idx          map[string]*objRow // "bucket/key" -> name row
 	res          map[string]*resRow // content id -> resource row
 	buckets      map[string]time.Time
@@ -185,6 +185,7 @@ type TieredStore struct {
 	// External control state, owned by the polling loop (except autoOn
 	// which the Run loop reads and test code flips via control rows):
 	autoOn atomic.Bool // false = background migration loop is paused
+	ovMu   sync.Mutex  // serializes read-modify-write updates to ov & control table
 	ov     atomic.Pointer[overrides]
 
 	// promoBusy dedupes in-flight read-through promotions per content id.
@@ -201,6 +202,12 @@ type TieredStore struct {
 	stopCancel context.CancelFunc
 	bgWG       sync.WaitGroup
 	closeOnce  sync.Once
+
+	// Batched async touch persistence: Get()/Head() update in-memory LastAccess
+	// and queue dirty timestamps without blocking reads on synchronous SQLite writes.
+	touchMu       sync.Mutex
+	dirtyObjTouch map[string]time.Time
+	dirtyResTouch map[string]time.Time
 }
 
 // SetNow injects a test clock. Not for production use.
@@ -733,6 +740,10 @@ func (t *TieredStore) Rebuild() error {
 	t.res = seen
 	t.idx = make(map[string]*objRow)
 	t.buckets = make(map[string]time.Time)
+	t.touchMu.Lock()
+	t.dirtyObjTouch = nil
+	t.dirtyResTouch = nil
+	t.touchMu.Unlock()
 	log.Printf("tier: rebuild: name layer lost (keys/buckets unrecoverable from content ids)")
 	log.Printf("tier: rebuild: %d resources marked refs=-1 (refcount unknowable, bytes kept)", len(seen))
 	return nil
@@ -835,13 +846,13 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 	// registration section, before the old-content release (never hold two
 	// content locks at once).
 
-	t.mu.Lock()
+	t.mu.RLock()
 	existing, exists := t.res[id]
 	oldID := ""
 	if old, ok := t.idx[fk]; ok {
 		oldID = old.ID
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 
 	now := t.now()
 	if exists {
@@ -901,6 +912,7 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 			unlockRes()
 			return Entry{}, err
 		}
+		t.clearDirtyResTouch(id)
 	}
 	// Snapshot the resource facts for the Entry INSIDE the same critical
 	// section: reading them after the unlock would race transfer/heal
@@ -968,6 +980,7 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 		t.mu.Unlock()
 		return Entry{}, err
 	}
+	t.clearDirtyObjTouch(fk)
 	if firstSeen {
 		if err := t.upBucketLocked(bucket, now); err != nil {
 			t.mu.Unlock()
@@ -1043,6 +1056,7 @@ func (t *TieredStore) releaseContent(ctx context.Context, id string) error {
 		return err
 	}
 	delete(t.res, id)
+	t.clearDirtyResTouch(id)
 	if err := t.delResLocked(id); err != nil {
 		t.mu.Unlock()
 		return err
@@ -1114,14 +1128,14 @@ func (t *TieredStore) reconcileRefs() error {
 // pre-fix states could leave refs=0 rows with bytes in the pools, and no
 // mechanism reclaimed them.
 func (t *TieredStore) sweepOrphans(ctx context.Context) {
-	t.mu.Lock()
+	t.mu.RLock()
 	orphans := make([]string, 0)
 	for id, r := range t.res {
 		if r.Refs == 0 {
 			orphans = append(orphans, id)
 		}
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	for _, id := range orphans {
 		unlock := t.lockKey(id)
 		t.mu.Lock()
@@ -1132,6 +1146,7 @@ func (t *TieredStore) sweepOrphans(ctx context.Context) {
 			continue
 		}
 		delete(t.res, id)
+		t.clearDirtyResTouch(id)
 		if err := t.delResLocked(id); err != nil {
 			t.mu.Unlock()
 			unlock()
@@ -1152,9 +1167,9 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 	unlock := t.lockKey(fk)
 	defer unlock()
 
-	t.mu.Lock()
+	t.mu.RLock()
 	src, ok := t.idx[fullKey(srcBucket, srcKey)]
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if !ok {
 		return Entry{}, store.ErrNotFound
 	}
@@ -1235,6 +1250,7 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 		unlockRes()
 		return Entry{}, err
 	}
+	t.clearDirtyObjTouch(fk)
 	if firstSeen {
 		if err := t.upBucketLocked(dstBucket, now); err != nil {
 			t.mu.Unlock()
@@ -1335,6 +1351,24 @@ func (t *TieredStore) promoteOnAccess() bool {
 	return promote
 }
 
+// coldAfter resolves the idle threshold: control override wins over Config.
+func (t *TieredStore) coldAfter() time.Duration {
+	d := t.cfg.ColdAfter
+	if ov := t.ov.Load(); ov != nil && ov.ColdAfter != nil {
+		d = *ov.ColdAfter
+	}
+	return d
+}
+
+// maxHotBytes resolves the hot pool byte quota: control override wins over Config.
+func (t *TieredStore) maxHotBytes() int64 {
+	v := t.cfg.MaxHotBytes
+	if ov := t.ov.Load(); ov != nil && ov.MaxHotBytes != nil {
+		v = *ov.MaxHotBytes
+	}
+	return v
+}
+
 // HeadObject mirrors GetObject without a body.
 func (t *TieredStore) HeadObject(ctx context.Context, bucket, key string) (Entry, error) {
 	fk := fullKey(bucket, key)
@@ -1385,6 +1419,7 @@ func (t *TieredStore) DeleteObject(ctx context.Context, bucket, key string) erro
 	}
 	id := o.ID
 	delete(t.idx, fk)
+	t.clearDirtyObjTouch(fk)
 	if err := t.delObjLocked(fk); err != nil {
 		t.mu.Unlock()
 		return err
@@ -1397,8 +1432,8 @@ func (t *TieredStore) DeleteObject(ctx context.Context, bucket, key string) erro
 }
 
 func (t *TieredStore) getEntry(fk string) (Entry, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	o, ok := t.idx[fk]
 	if !ok {
 		return Entry{}, store.ErrNotFound
@@ -1435,13 +1470,13 @@ func (t *TieredStore) getEntry(fk string) (Entry, error) {
 // does NOT take the content-id lock: it only mutates Pool under t.mu, and
 // the same field is only ever touched under t.mu elsewhere.
 func (t *TieredStore) heal(ctx context.Context, id string) (*resRow, error) {
-	t.mu.Lock()
+	t.mu.RLock()
 	cur, ok := t.res[id]
 	curPool := ""
 	if ok {
 		curPool = cur.Pool
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if !ok {
 		return nil, store.ErrNotFound
 	}
@@ -1465,9 +1500,21 @@ func (t *TieredStore) heal(ctx context.Context, id string) (*resRow, error) {
 	return nil, store.ErrNotFound
 }
 
-// touch records a read access on the key and bubbles the max access time
-// up to the content resource (dedup: any alias's access keeps the shared
-// bytes warm). Write-through both rows.
+func (t *TieredStore) clearDirtyObjTouch(fk string) {
+	t.touchMu.Lock()
+	delete(t.dirtyObjTouch, fk)
+	t.touchMu.Unlock()
+}
+
+func (t *TieredStore) clearDirtyResTouch(id string) {
+	t.touchMu.Lock()
+	delete(t.dirtyResTouch, id)
+	t.touchMu.Unlock()
+}
+
+// touch records an object read in memory and queues it for batched SQLite
+// persistence (FlushTouches) instead of performing two synchronous SQLite
+// writes while holding the global mutex on every GET.
 func (t *TieredStore) touch(fk, id string) {
 	now := t.now()
 	t.mu.Lock()
@@ -1476,14 +1523,109 @@ func (t *TieredStore) touch(fk, id string) {
 	if !ok {
 		return
 	}
-	o.LastAccess = now
-	if err := t.upsertObjLocked(fk, o); err != nil {
-		log.Printf("tier: touch %s: %v", fk, err)
+	if now.After(o.LastAccess) {
+		o.LastAccess = now
 	}
+	objTS := o.LastAccess
+	updateRes := false
+	var resTS time.Time
 	if r, ok := t.res[id]; ok && now.After(r.LastAccess) {
 		r.LastAccess = now
-		if err := t.upsertResLocked(id, r); err != nil {
-			log.Printf("tier: touch res %s: %v", shortID(id), err)
+		resTS = now
+		updateRes = true
+	}
+
+	t.touchMu.Lock()
+	if t.dirtyObjTouch == nil {
+		t.dirtyObjTouch = make(map[string]time.Time)
+	}
+	if prev, exists := t.dirtyObjTouch[fk]; !exists || objTS.After(prev) {
+		t.dirtyObjTouch[fk] = objTS
+	}
+	if updateRes {
+		if t.dirtyResTouch == nil {
+			t.dirtyResTouch = make(map[string]time.Time)
+		}
+		if prev, exists := t.dirtyResTouch[id]; !exists || resTS.After(prev) {
+			t.dirtyResTouch[id] = resTS
+		}
+	}
+	t.touchMu.Unlock()
+}
+
+// FlushTouches persists queued read timestamps in a single SQLite transaction.
+// Called periodically from Run() and once during Close().
+func (t *TieredStore) FlushTouches() {
+	t.touchMu.Lock()
+	if len(t.dirtyObjTouch) == 0 && len(t.dirtyResTouch) == 0 {
+		t.touchMu.Unlock()
+		return
+	}
+	objs := t.dirtyObjTouch
+	ress := t.dirtyResTouch
+	t.dirtyObjTouch = make(map[string]time.Time)
+	t.dirtyResTouch = make(map[string]time.Time)
+	t.touchMu.Unlock()
+
+	t.mu.RLock()
+	db := t.db
+	if db == nil {
+		t.mu.RUnlock()
+		return
+	}
+	err := flushTouchesTx(db, objs, ress)
+	t.mu.RUnlock()
+	if err != nil {
+		log.Printf("tier: flush touches: %v", err)
+		t.requeueTouches(objs, ress)
+	}
+}
+
+func flushTouchesTx(db *sql.DB, objs, ress map[string]time.Time) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+	for fk, ts := range objs {
+		s := tsString(ts)
+		if _, err := tx.Exec(`UPDATE objects SET last_access = ? WHERE fk = ? AND last_access < ?`, s, fk, s); err != nil {
+			return fmt.Errorf("obj %s: %w", fk, err)
+		}
+	}
+	for id, ts := range ress {
+		s := tsString(ts)
+		if _, err := tx.Exec(`UPDATE resources SET last_access = ? WHERE id = ? AND last_access < ?`, s, id, s); err != nil {
+			return fmt.Errorf("res %s: %w", shortID(id), err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit: %w", err)
+	}
+	return nil
+}
+
+func (t *TieredStore) requeueTouches(objs, ress map[string]time.Time) {
+	t.touchMu.Lock()
+	defer t.touchMu.Unlock()
+	if len(objs) > 0 {
+		if t.dirtyObjTouch == nil {
+			t.dirtyObjTouch = make(map[string]time.Time, len(objs))
+		}
+		for fk, ts := range objs {
+			if prev, exists := t.dirtyObjTouch[fk]; !exists || ts.After(prev) {
+				t.dirtyObjTouch[fk] = ts
+			}
+		}
+	}
+	if len(ress) > 0 {
+		if t.dirtyResTouch == nil {
+			t.dirtyResTouch = make(map[string]time.Time, len(ress))
+		}
+		for id, ts := range ress {
+			if prev, exists := t.dirtyResTouch[id]; !exists || ts.After(prev) {
+				t.dirtyResTouch[id] = ts
+			}
 		}
 	}
 }
@@ -1529,7 +1671,7 @@ func (t *TieredStore) ListObjects(ctx context.Context, p ListParams) (ListResult
 	keyPrefix := base + p.Prefix
 	var out ListResult
 
-	t.mu.Lock()
+	t.mu.RLock()
 	keys := make([]string, 0, len(t.idx))
 	for fk := range t.idx {
 		if strings.HasPrefix(fk, keyPrefix) {
@@ -1537,7 +1679,7 @@ func (t *TieredStore) ListObjects(ctx context.Context, p ListParams) (ListResult
 		}
 	}
 	sort.Strings(keys)
-	t.mu.Unlock()
+	t.mu.RUnlock()
 
 	emitted := 0
 	lastEmitted := "" // deepest key consumed so far (monotonic)
@@ -1616,8 +1758,8 @@ func (t *TieredStore) ListObjects(ctx context.Context, p ListParams) (ListResult
 
 // ListBuckets returns every bucket the frontend created, oldest first.
 func (t *TieredStore) ListBuckets(ctx context.Context) ([]store.BucketInfo, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	out := make([]store.BucketInfo, 0, len(t.buckets))
 	for name, created := range t.buckets {
 		out = append(out, store.BucketInfo{Name: name, Created: created})
@@ -1629,9 +1771,9 @@ func (t *TieredStore) ListBuckets(ctx context.Context) ([]store.BucketInfo, erro
 // CreateBucket records the bucket and ensures the pools can accept writes
 // (idempotent on the backends).
 func (t *TieredStore) CreateBucket(ctx context.Context, bucket string) error {
-	t.mu.Lock()
+	t.mu.RLock()
 	_, exists := t.buckets[bucket]
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if exists {
 		return store.ErrBucketExists
 	}
@@ -1650,9 +1792,9 @@ func (t *TieredStore) CreateBucket(ctx context.Context, bucket string) error {
 
 // HeadBucket reports whether the bucket exists.
 func (t *TieredStore) HeadBucket(ctx context.Context, bucket string) error {
-	t.mu.Lock()
+	t.mu.RLock()
 	_, ok := t.buckets[bucket]
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if !ok {
 		return store.ErrNotFound
 	}
@@ -1694,6 +1836,7 @@ func (t *TieredStore) Close() error {
 			t.stopCancel()
 		}
 		t.bgWG.Wait()
+		t.FlushTouches()
 
 		t.mu.Lock()
 		defer t.mu.Unlock()
@@ -1726,6 +1869,22 @@ func (t *TieredStore) Run(ctx context.Context, interval time.Duration) {
 	defer runCancel()
 	stopBridge := context.AfterFunc(ctx, runCancel)
 	defer stopBridge()
+
+	t.bgWG.Add(1)
+	go func() {
+		defer t.bgWG.Done()
+		ft := time.NewTicker(30 * time.Second)
+		defer ft.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				t.FlushTouches()
+				return
+			case <-ft.C:
+				t.FlushTouches()
+			}
+		}
+	}()
 
 	// Pool temp cleanup, best-effort, on EVERY pool that implements it
 	// (hot + colds; MemStore has no sweep). Both backends implement
@@ -1917,6 +2076,8 @@ const tmpCleanupAge = 24 * time.Hour
 // poll: DELETing a control row therefore reverts that knob to the config
 // value immediately (fresh struct = nil fields = use Config).
 func (t *TieredStore) consumeControl(ctx context.Context) {
+	t.ovMu.Lock()
+	defer t.ovMu.Unlock()
 	rows, err := t.db.QueryContext(ctx, `SELECT k, v FROM control`)
 	if err != nil {
 		log.Printf("tier: control read: %v", err)
@@ -2034,13 +2195,13 @@ func (t *TieredStore) execCommand(ctx context.Context, verb, arg string) error {
 	}
 	switch verb {
 	case "migrate":
-		t.mu.Lock()
+		t.mu.RLock()
 		r, ok := t.res[id]
 		curPool := ""
 		if ok {
 			curPool = r.Pool
 		}
-		t.mu.Unlock()
+		t.mu.RUnlock()
 		if !ok {
 			return store.ErrNotFound
 		}
@@ -2055,13 +2216,13 @@ func (t *TieredStore) execCommand(ctx context.Context, verb, arg string) error {
 		// concurrent auto-move yields a clean error instead of corruption.
 		return t.transfer(ctx, id, t.hot(), target)
 	case "promote":
-		t.mu.Lock()
+		t.mu.RLock()
 		r, ok := t.res[id]
 		curPool := ""
 		if ok {
 			curPool = r.Pool
 		}
-		t.mu.Unlock()
+		t.mu.RUnlock()
 		if !ok {
 			return store.ErrNotFound
 		}
@@ -2082,12 +2243,12 @@ func (t *TieredStore) execCommand(ctx context.Context, verb, arg string) error {
 // bare content id (trusted as-is; wrong ids fail later in transfer).
 func (t *TieredStore) resolveCommandID(arg string) (string, error) {
 	if strings.Contains(arg, "/") {
-		t.mu.Lock()
-		defer t.mu.Unlock()
+		t.mu.RLock()
+		defer t.mu.RUnlock()
 		if o, ok := t.idx[arg]; ok {
 			return o.ID, nil
 		}
-		return "", fmt.Errorf("key %q not found", arg)
+		return "", fmt.Errorf("key %q: %w", arg, store.ErrNotFound)
 	}
 	return arg, nil
 }
@@ -2128,7 +2289,7 @@ func (t *TieredStore) RunOnce() {
 			maxHot = *ov.MaxHotBytes
 		}
 	}
-	t.mu.Lock()
+	t.mu.RLock()
 	now := t.now()
 	var hotIDs []string
 	var hotBytes int64
@@ -2176,7 +2337,7 @@ func (t *TieredStore) RunOnce() {
 		candidates = append(candidates, id)
 	}
 	sort.Strings(candidates)
-	t.mu.Unlock()
+	t.mu.RUnlock()
 
 	for _, id := range candidates {
 		target := t.nextCold()
@@ -2240,13 +2401,13 @@ func (t *TieredStore) startPromote(ctx context.Context, id string) {
 // (a second lock on the same id in this goroutine would deadlock forever —
 // this exact bug shipped once; see git history of promote).
 func (t *TieredStore) promote(ctx context.Context, id string) {
-	t.mu.Lock()
+	t.mu.RLock()
 	r, ok := t.res[id]
 	curPool := ""
 	if ok {
 		curPool = r.Pool
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if !ok || curPool == t.cfg.Hot {
 		return
 	}
@@ -2280,7 +2441,7 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 		return fmt.Errorf("transfer %s: source and target pool are both %q", shortID(id), from.Name())
 	}
 
-	t.mu.Lock()
+	t.mu.RLock()
 	r, ok := t.res[id]
 	curPool := ""
 	origETag := ""
@@ -2288,7 +2449,7 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 		curPool = r.Pool
 		origETag = r.ETag
 	}
-	t.mu.Unlock()
+	t.mu.RUnlock()
 	if !ok || curPool != from.Name() {
 		return nil // gone or already moved
 	}
