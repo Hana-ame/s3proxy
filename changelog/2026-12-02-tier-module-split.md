@@ -1,6 +1,6 @@
 # 2026-12-02 — `tier.go` 按职责拆成三个文件，孤儿资源回收补齐
 
-> 纯结构重整 + 一处文档纠偏，无对外 API 变化。`internal/tier/tier.go` 从 **2538 行**降到 **1850 行**。
+> 纯结构重整 + 一处文档纠偏，无对外 API 变化。`internal/tier/tier.go` 从 **2538 行**降到 **1849 行**。
 
 ## 变更（Changed）
 
@@ -8,9 +8,11 @@
 
 | 文件 | 行数 | 职责 |
 | --- | --- | --- |
-| [`tier.go`](../internal/tier/tier.go) | 1850 | 核心：`PutObject` / `GetObject` / `CopyObject` / `DeleteObject` / `ListObjects` / 桶操作、`releaseContent` / `reconcileRefs` / `sweepOrphans`、touch 批量落盘、`heal` |
-| [`tier_migrate.go`](../internal/tier/tier_migrate.go) | 408 | 冷热迁移：`Run` / `RunOnce` / `nextCold` / `startPromote` / `promote` / `transfer` |
-| [`tier_control.go`](../internal/tier/tier_control.go) | 308 | 外部控制面：`pollControl` / `consumeControl` / `consumeCommands` / `execCommand` / `resolveCommandID` / sentinel 文件 mtime 监视 |
+| [`tier.go`](../internal/tier/tier.go) | 1849 | 核心：`PutObject` / `GetObject` / `CopyObject` / `DeleteObject` / `ListObjects` / 桶操作、`releaseContent` / `reconcileRefs` / `sweepOrphans`、touch 批量落盘、`heal` |
+| [`tier_migrate.go`](../internal/tier/tier_migrate.go) | 407 | 冷热迁移：`Run` / `RunOnce` / `nextCold` / `startPromote` / `promote` / `transfer` |
+| [`tier_control.go`](../internal/tier/tier_control.go) | 307 | 外部控制面：`pollControl` / `consumeControl` / `consumeCommands` / `execCommand` / `resolveCommandID` / sentinel 文件 mtime 监视 |
+
+三个文件合计 2563 行，比拆分前多 25 行——多出的部分是 `tier_migrate.go` / `tier_control.go` 各自的 `package` 声明、`import` 块与段落注释，**没有逻辑重复**。
 
 * 三个文件都在 `package tier` 内，符号可见性、初始化顺序、`sync.Once` 语义全部不变，**没有任何 import 路径需要改**。
 * `overrides` 结构体与 `promoteOnAccess()` / `coldAfter()` / `maxHotBytes()` 三个控制覆盖读取函数留在 `tier.go`（它们被核心路径直接调用），控制面的"写入侧"才在 `tier_control.go`。
