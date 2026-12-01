@@ -69,7 +69,8 @@ jobs:
             TestUpgradePresignedPostRejectsExpiredPolicy \
             TestUpgradePresignedPostEnforcesContentLengthRange \
             TestUpgradeWebhookEventMatching \
-            TestUpgradeWebhookDeliversObjectCreated
+            TestUpgradeWebhookDeliversObjectCreated \
+            TestUpgradeWebhookBlocksPrivateIPsByDefault
           do
             if ! grep -q -- "--- PASS: $name" /tmp/upgrade.tests; then
               echo "MISSING or FAILED: $name"

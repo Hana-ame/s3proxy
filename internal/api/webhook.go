@@ -30,6 +30,7 @@ type WebhookConfig struct {
 	Prefix           string   `json:"prefix,omitempty"`             // optional key prefix filter
 	Secret           string   `json:"secret,omitempty"`             // optional HMAC-SHA256 signing secret
 	AllowMetadataIPs bool     `json:"allow_metadata_ips,omitempty"` // default false: reject cloud metadata/link-local IPs
+	AllowPrivateIPs  bool     `json:"allow_private_ips,omitempty"`  // default false: reject loopback & RFC1918/ULA private IPs
 }
 
 type webhookTask struct {
@@ -47,6 +48,13 @@ type webhookDispatcher struct {
 	closed          bool
 }
 
+func isPrivateOrLoopbackIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified()
+}
+
 func isMetadataIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -61,7 +69,7 @@ func isMetadataIP(ip net.IP) bool {
 	return false
 }
 
-func newWebhookHTTPClient(rejectMetadataIPs bool) *http.Client {
+func newWebhookHTTPClient(rejectMetadataIPs, rejectPrivateIPs bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
@@ -71,7 +79,7 @@ func newWebhookHTTPClient(rejectMetadataIPs bool) *http.Client {
 		MaxIdleConnsPerHost: 8,
 		IdleConnTimeout:     60 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if !rejectMetadataIPs {
+			if !rejectMetadataIPs && !rejectPrivateIPs {
 				return dialer.DialContext(ctx, network, addr)
 			}
 			host, port, err := net.SplitHostPort(addr)
@@ -85,6 +93,9 @@ func newWebhookHTTPClient(rejectMetadataIPs bool) *http.Client {
 			for _, ipAddr := range ips {
 				if isMetadataIP(ipAddr.IP) {
 					return nil, errors.New("webhook target resolves to blocked metadata/link-local IP")
+				}
+				if rejectPrivateIPs && isPrivateOrLoopbackIP(ipAddr.IP) {
+					return nil, errors.New("webhook target resolves to blocked private/loopback IP")
 				}
 			}
 			var lastErr error
@@ -112,8 +123,8 @@ func newWebhookHTTPClient(rejectMetadataIPs bool) *http.Client {
 
 func newWebhookDispatcher() *webhookDispatcher {
 	d := &webhookDispatcher{
-		client:          newWebhookHTTPClient(true),
-		allowMetaClient: newWebhookHTTPClient(false),
+		client:          newWebhookHTTPClient(true, true),
+		allowMetaClient: newWebhookHTTPClient(false, false),
 		ch:              make(chan webhookTask, webhookQueueSize),
 	}
 	for i := 0; i < webhookWorkers; i++ {
@@ -146,7 +157,7 @@ func (d *webhookDispatcher) deliver(task webhookTask) {
 		req.Header.Set("X-S3-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 	cli := d.client
-	if task.hook.AllowMetadataIPs {
+	if task.hook.AllowMetadataIPs || task.hook.AllowPrivateIPs {
 		cli = d.allowMetaClient
 	}
 	resp, err := cli.Do(req)

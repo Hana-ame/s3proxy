@@ -453,9 +453,10 @@ func TestUpgradeWebhookDeliversObjectCreated(t *testing.T) {
 	defer hook.Close()
 
 	srv.SetWebhooks([]WebhookConfig{{
-		URL:    hook.URL,
-		Events: []string{"ObjectCreated:*"},
-		Secret: "hook-secret",
+		URL:             hook.URL,
+		Events:          []string{"ObjectCreated:*"},
+		Secret:          "hook-secret",
+		AllowPrivateIPs: true,
 	}})
 
 	createBucket(t, ts.URL, "bkt")
@@ -512,5 +513,32 @@ func TestUpgradeWebhookDeliversObjectCreated(t *testing.T) {
 	}
 	if got, want := rec.S3.Object.ETag, strings.Trim(etag, `"`); got != want {
 		t.Fatalf("object eTag = %q, want %q", got, want)
+	}
+}
+
+func TestUpgradeWebhookBlocksPrivateIPsByDefault(t *testing.T) {
+	ts, srv, _ := newTestServer(t, "hot", "cold", tier.Config{Hot: "hot", Cold: []string{"cold"}})
+	hit := make(chan struct{}, 1)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer hook.Close()
+
+	srv.SetWebhooks([]WebhookConfig{{
+		URL:    hook.URL,
+		Events: []string{"ObjectCreated:*"},
+	}})
+
+	createBucket(t, ts.URL, "bkt")
+	putObject(t, ts.URL, "/bkt/blocked.txt", []byte("no-ssrf"), nil)
+
+	select {
+	case <-hit:
+		t.Fatal("webhook unexpectedly delivered to loopback IP when AllowPrivateIPs is false")
+	case <-time.After(300 * time.Millisecond):
 	}
 }
