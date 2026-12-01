@@ -18,7 +18,7 @@
 | `PUT` / `POST` / `DELETE` | `/<bucket>/<key>`、`?x-amz-copy-source`、`?uploads`、`?partNumber&uploadId`、`?uploadId` | **带 Auth** | SigV4（含 `UNSIGNED-PAYLOAD` 与 `aws-chunked` 流式校验和） | 流式上传、去重复制、分片上传与合并 |
 | `s3-admin` CLI | `status` / `pause` / `resume` / `set` / `migrate` / `promote` | **Admin（本地）** | 宿主机/容器内直接读写 `state_dir/tier.db` | 运行时策略热覆盖与一次性强制迁移/提升，毫秒级生效 |
 
-> 在 `atlas-workshop` 套件中，`s3-proxy` 默认仅监听容器内部 `127.0.0.1:9000`，不直接对外暴露，由 `atlas-hybrid-canvas` 通过 `/api/storage/*` 统一对外代理。
+> 在 `atlas-workshop` 套件中，`s3-proxy` 默认监听容器内 `127.0.0.1:9000`，并通过 nginx 的 `Host: s3.*` / `s3proxy.*` vhost 在 `:8080` **零前缀对外暴露**：对象路径与独立部署完全一致，即原生 `/<bucket>/<key>`，没有 `/s3` 前缀。任何 S3 客户端都可直接用 SigV4 访问 `http(s)://s3.<host>:8080/<bucket>/<key>`；`atlas-hybrid-canvas` 的 `/api/storage/*` 只是额外提供的便利 API，并非唯一入口。
 
 ## 架构与两层数据模型
 
@@ -83,4 +83,4 @@ s3-admin /var/lib/s3-proxy/tier.db status
 
 ## Atlas Workshop 生态
 
-本仓库可独立部署，也作为 [**atlas-workshop**](https://github.com/Hana-ame/atlas-workshop) 容器内默认开启的本地对象存储引擎（`127.0.0.1:9000`），为 [**atlas-hybrid-canvas**](https://github.com/Hana-ame/atlas-hybrid-canvas) 等组件提供热/冷分层存储支持。
+本仓库可独立部署，也作为 [**atlas-workshop**](https://github.com/Hana-ame/atlas-workshop) 容器内默认开启的对象存储引擎：容器内监听 `127.0.0.1:9000`，并通过 `Host: s3.*` vhost 在 `:8080` 以原生 `/<bucket>/<key>` **零前缀对外暴露**。无论独立部署还是打包进 `:8080`，对象路径始终是 `/<bucket>/<key>`，不添加任何前缀；为 [**atlas-hybrid-canvas**](https://github.com/Hana-ame/atlas-hybrid-canvas) 等组件提供热/冷分层存储支持。
