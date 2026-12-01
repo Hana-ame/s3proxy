@@ -34,7 +34,7 @@ SELECT id, pool, refs, last_access,
 FROM resources;
 ```
 
-`resources.refs` 归零且名字层无引用的资源是**孤儿**,当前版本不会自动回收(见"已知限制")。
+`resources.refs` 归零且名字层无引用的资源是**孤儿**,后台定期扫描（`sweepOrphans`）会在内容锁保护下自动回收其物理字节（重建索引标记 `refs = -1` 永久豁免）。
 
 ## 控制:只允许写这两张表
 

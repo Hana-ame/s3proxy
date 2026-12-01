@@ -40,12 +40,14 @@ type webhookTask struct {
 }
 
 type webhookDispatcher struct {
-	client          *http.Client
-	allowMetaClient *http.Client
-	ch              chan webhookTask
-	wg              sync.WaitGroup
-	mu              sync.RWMutex
-	closed          bool
+	client              *http.Client
+	allowPrivateClient  *http.Client
+	allowMetaOnlyClient *http.Client
+	allowAllClient      *http.Client
+	ch                  chan webhookTask
+	wg                  sync.WaitGroup
+	mu                  sync.RWMutex
+	closed              bool
 }
 
 func isPrivateOrLoopbackIP(ip net.IP) bool {
@@ -123,9 +125,11 @@ func newWebhookHTTPClient(rejectMetadataIPs, rejectPrivateIPs bool) *http.Client
 
 func newWebhookDispatcher() *webhookDispatcher {
 	d := &webhookDispatcher{
-		client:          newWebhookHTTPClient(true, true),
-		allowMetaClient: newWebhookHTTPClient(false, false),
-		ch:              make(chan webhookTask, webhookQueueSize),
+		client:              newWebhookHTTPClient(true, true),
+		allowPrivateClient:  newWebhookHTTPClient(true, false),
+		allowMetaOnlyClient: newWebhookHTTPClient(false, true),
+		allowAllClient:      newWebhookHTTPClient(false, false),
+		ch:                  make(chan webhookTask, webhookQueueSize),
 	}
 	for i := 0; i < webhookWorkers; i++ {
 		d.wg.Add(1)
@@ -157,8 +161,13 @@ func (d *webhookDispatcher) deliver(task webhookTask) {
 		req.Header.Set("X-S3-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
 	}
 	cli := d.client
-	if task.hook.AllowMetadataIPs || task.hook.AllowPrivateIPs {
-		cli = d.allowMetaClient
+	switch {
+	case task.hook.AllowMetadataIPs && task.hook.AllowPrivateIPs:
+		cli = d.allowAllClient
+	case task.hook.AllowPrivateIPs:
+		cli = d.allowPrivateClient
+	case task.hook.AllowMetadataIPs:
+		cli = d.allowMetaOnlyClient
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
@@ -196,8 +205,14 @@ func (d *webhookDispatcher) close() {
 	close(d.ch)
 	d.mu.Unlock()
 	d.wg.Wait()
-	d.client.CloseIdleConnections()
-	d.allowMetaClient.CloseIdleConnections()
+	for _, c := range []*http.Client{
+		d.client,
+		d.allowPrivateClient,
+		d.allowMetaOnlyClient,
+		d.allowAllClient,
+	} {
+		c.CloseIdleConnections()
+	}
 }
 
 func (s *Server) SetWebhooks(hooks []WebhookConfig) {
