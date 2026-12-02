@@ -118,8 +118,33 @@ func (s *Server) isCommonPrefixAllowed(ak, bucket, commonPrefix string) bool {
 	return false
 }
 
+func (s *Server) checkBulkDeletePolicy(ak, bucket string) *s3Err {
+	if s.noAuth || ak == "" || len(s.access.CredPolicies) == 0 {
+		return nil
+	}
+	pol, ok := s.access.CredPolicies[ak]
+	if !ok {
+		return nil
+	}
+	if pol.ReadOnly {
+		return &s3Err{
+			status:  http.StatusForbidden,
+			code:    "AccessDenied",
+			message: "Access Denied: read-only credentials cannot perform write operations.",
+		}
+	}
+	if len(pol.AllowedPrefixes) > 0 && !s.isBucketAllowed(ak, bucket) {
+		return &s3Err{
+			status:  http.StatusForbidden,
+			code:    "AccessDenied",
+			message: "Access Denied: target path is outside allowed_prefixes for this credential.",
+		}
+	}
+	return nil
+}
+
 func (s *Server) checkCredPolicy(ak, method, bucket, key string) *s3Err {
-	if ak == "" || len(s.access.CredPolicies) == 0 {
+	if s.noAuth || ak == "" || len(s.access.CredPolicies) == 0 {
 		return nil
 	}
 	pol, ok := s.access.CredPolicies[ak]

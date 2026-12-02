@@ -291,8 +291,22 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, req
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 2<<20))
+	verifiedBody, _, serr := wrapPayloadSHA256(r, r.Body)
+	if serr != nil {
+		writeError(w, r, serr, requestID)
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(verifiedBody, 2<<20))
 	if err != nil {
+		var shaErr errSHA256Mismatch
+		if errors.As(err, &shaErr) {
+			writeError(w, r, &s3Err{
+				status:  http.StatusBadRequest,
+				code:    "XAmzContentSHA256Mismatch",
+				message: "The provided 'x-amz-content-sha256' header does not match what was computed.",
+			}, requestID)
+			return
+		}
 		writeError(w, r, fmtErr("%v", err), requestID)
 		return
 	}

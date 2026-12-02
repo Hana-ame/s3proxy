@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -85,6 +86,7 @@ type config struct {
 	Region      string        `json:"region"`
 	BaseHost    string        `json:"base_host"` // optional: enables virtual-host style addressing
 	StateDir    string        `json:"state_dir"` // index + multipart staging
+	NoAuth      bool          `json:"no_auth,omitempty"`
 	ClientCreds []cred        `json:"client_creds"`
 	Pools       []poolConfig  `json:"pools"`
 	Tiering     tieringConfig `json:"tiering"`
@@ -126,12 +128,33 @@ func loadConfig(path string) (config, error) {
 	if cfg.Tiering.ScanInterval.Duration <= 0 {
 		cfg.Tiering.ScanInterval.Duration = time.Hour
 	}
+	if envNoAuth := strings.TrimSpace(strings.ToLower(os.Getenv("S3_NO_AUTH"))); envNoAuth == "true" || envNoAuth == "1" {
+		cfg.NoAuth = true
+	}
 	return cfg, nil
 }
 
 func (c config) validate() error {
-	if len(c.ClientCreds) == 0 {
-		return fmt.Errorf("client_creds must contain at least one ak/sk pair")
+	if !c.NoAuth {
+		if len(c.ClientCreds) == 0 {
+			return fmt.Errorf("client_creds must contain at least one ak/sk pair (or set no_auth=true / S3_NO_AUTH=true for CI/self-test)")
+		}
+		seenAK := make(map[string]bool, len(c.ClientCreds))
+		for i, k := range c.ClientCreds {
+			if k.AK == "" || k.SK == "" {
+				return fmt.Errorf("client_creds[%d]: both ak and sk are required", i)
+			}
+			if seenAK[k.AK] {
+				return fmt.Errorf("client_creds[%d]: duplicate ak %q", i, k.AK)
+			}
+			seenAK[k.AK] = true
+			if strings.HasPrefix(k.SK, "change-me-") {
+				return fmt.Errorf("client_creds[%d] (%q): sk must not use placeholder prefix \"change-me-\"", i, k.AK)
+			}
+			if len(k.SK) < 16 {
+				return fmt.Errorf("client_creds[%d] (%q): sk must be at least 16 characters", i, k.AK)
+			}
+		}
 	}
 	if len(c.Pools) == 0 {
 		return fmt.Errorf("at least one pool is required")
@@ -285,10 +308,15 @@ func main() {
 		log.Printf("warning: failed to start admin UDS: %v", err)
 	}
 
+	if cfg.NoAuth {
+		log.Printf("WARN: [s3-proxy] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)")
+	}
+
 	handler, err := api.New(t, creds, cfg.Region, cfg.BaseHost, cfg.StateDir, cfg.MaxObjectBytes)
 	if err != nil {
 		log.Fatal(err)
 	}
+	handler.SetNoAuth(cfg.NoAuth)
 	handler.SetAccessConfig(api.AccessConfig{
 		CredPolicies:       credPolicies,
 		PublicReadBuckets:  cfg.PublicReadBuckets,

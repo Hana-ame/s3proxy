@@ -240,7 +240,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 	q := r.URL.Query()
 	respCT := q.Get("response-content-type")
 	respCD := q.Get("response-content-disposition")
-	if (respCT != "" || respCD != "") && ak == "" {
+	if (respCT != "" || respCD != "") && ak == "" && !s.noAuth {
 		writeError(w, r, &s3Err{
 			status:  http.StatusBadRequest,
 			code:    "InvalidRequest",
@@ -280,7 +280,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 		// has to guess between "no range" and "first byte".
 		rng = store.Range{Start: 0, End: -1}
 	}
-	res, _, err := s.tier.GetObject(r.Context(), bucket, key, rng)
+	res, fresh, err := s.tier.GetObject(r.Context(), bucket, key, rng)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, errNotFoundKey(bucket, key), requestID)
@@ -290,6 +290,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 		return
 	}
 	defer res.Body.Close()
+	e = fresh
 
 	writeObjectHeaders(w, &e)
 	span := res.Span
@@ -482,8 +483,18 @@ func (s *Server) handlePutObject(w http.ResponseWriter, r *http.Request, request
 		MD5Hex:       md5Hex,
 		Metadata:     userMetadata(r),
 		StorageClass: r.Header.Get("x-amz-storage-class"),
+		IfMatch:      strings.TrimSpace(r.Header.Get("If-Match")),
+		IfNoneMatch:  strings.TrimSpace(r.Header.Get("If-None-Match")),
 	})
 	if err != nil {
+		if errors.Is(err, tier.ErrPreconditionFailed) {
+			writeError(w, r, &s3Err{
+				status:  http.StatusPreconditionFailed,
+				code:    "PreconditionFailed",
+				message: "At least one of the pre-conditions you specified did not hold.",
+			}, requestID)
+			return
+		}
 		if errors.Is(err, tier.ErrBadDigest) {
 			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "BadDigest", message: "The Content-MD5 you specified did not match what we received."}, requestID)
 			return

@@ -15,7 +15,7 @@ func validConfig() config {
 		Listen: "0.0.0.0:9000",
 		Region: "us-east-1",
 		ClientCreds: []cred{
-			{AK: "ak", SK: "sk"},
+			{AK: "ak", SK: "test-secret-key-0123456789"},
 		},
 		Pools: []poolConfig{
 			{Name: "hot", Backend: "local", Path: "/tmp/hot"},

@@ -50,11 +50,32 @@ type webhookDispatcher struct {
 	closed              bool
 }
 
+func mustParseCIDR(s string) *net.IPNet {
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		panic(err)
+	}
+	return n
+}
+
+var (
+	cgnatNet     = mustParseCIDR("100.64.0.0/10") // CGNAT / Alibaba Cloud IMDS (100.100.100.200)
+	benchmarkNet = mustParseCIDR("198.18.0.0/15") // RFC 2544 benchmarking
+)
+
 func isPrivateOrLoopbackIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified()
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		if cgnatNet.Contains(ip4) || benchmarkNet.Contains(ip4) {
+			return true
+		}
+	}
+	return false
 }
 
 func isMetadataIP(ip net.IP) bool {
@@ -93,7 +114,7 @@ func newWebhookHTTPClient(rejectMetadataIPs, rejectPrivateIPs bool) *http.Client
 				return nil, err
 			}
 			for _, ipAddr := range ips {
-				if isMetadataIP(ipAddr.IP) {
+				if rejectMetadataIPs && isMetadataIP(ipAddr.IP) {
 					return nil, errors.New("webhook target resolves to blocked metadata/link-local IP")
 				}
 				if rejectPrivateIPs && isPrivateOrLoopbackIP(ipAddr.IP) {

@@ -104,11 +104,31 @@ type PutOpts struct {
 	MD5Hex       string // expected content digest (from Content-MD5); empty = no check
 	Metadata     map[string]string
 	StorageClass string
+	IfMatch      string // conditional PUT: require current object ETag to match
+	IfNoneMatch  string // conditional PUT: "*" requires absent, or ETag must not match
 }
 
 // ErrBadDigest reports that the client-supplied Content-MD5 did not match
 // the ingested bytes; the write was refused and no state was changed.
 var ErrBadDigest = errors.New("bad digest")
+
+// ErrPreconditionFailed reports that a conditional write precondition
+// (If-Match / If-None-Match) was not satisfied under the key lock.
+var ErrPreconditionFailed = errors.New("precondition failed")
+
+// etagMatches compares a client-supplied ETag list (comma-separated, quoted or
+// unquoted, with "*" as wildcard) against a stored ETag.
+func etagMatches(list, etag string) bool {
+	ours := strings.Trim(etag, `"`)
+	valid := ours != ""
+	for _, item := range strings.Split(list, ",") {
+		t := strings.TrimSpace(strings.Trim(item, `"`))
+		if t == "*" || (valid && strings.EqualFold(t, ours)) {
+			return true
+		}
+	}
+	return false
+}
 
 // Config defines the tiering policy.
 type Config struct {
@@ -835,13 +855,48 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 
 	unlockKey := t.lockKey(fk)
 	defer unlockKey()
+
+	// Atomic conditional PUT check under lockKey(fk) + t.mu.Lock().
+	if opts.IfNoneMatch != "" || opts.IfMatch != "" {
+		t.mu.Lock()
+		oldObj, hasOldObj := t.idx[fk]
+		var oldETag string
+		hasCurrent := false
+		if hasOldObj {
+			if oldRes, ok := t.res[oldObj.ID]; ok {
+				hasCurrent = true
+				oldETag = oldRes.ETag
+			}
+		}
+		precondFail := false
+		if inm := strings.TrimSpace(opts.IfNoneMatch); inm != "" {
+			if hasCurrent && etagMatches(inm, oldETag) {
+				precondFail = true
+			}
+		}
+		if !precondFail {
+			if im := strings.TrimSpace(opts.IfMatch); im != "" {
+				if !hasCurrent || !etagMatches(im, oldETag) {
+					precondFail = true
+				}
+			}
+		}
+		t.mu.Unlock()
+		if precondFail {
+			if err := hot.Delete(ctx, tmpKey); err != nil {
+				log.Printf("tier: precondition-failed tmp cleanup: %v", err)
+			}
+			return Entry{}, ErrPreconditionFailed
+		}
+	}
+
 	// Order matters: key lock BEFORE the content lock, same as every other
 	// op (DeleteObject, CopyObject) — taking them the other way around
 	// would ABBA-deadlock against a concurrent DeleteObject of this key.
 	unlockRes := t.lockKey(id)
 	// NOTE: no defer — this lock is released explicitly after the
-	// registration section, before the old-content release (never hold two
-	// content locks at once).
+	// registration and name-layer commit section, before the old-content
+	// release (never hold two content locks at once).
 
 	t.mu.RLock()
 	existing, exists := t.res[id]
@@ -877,39 +932,77 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 		}
 	}
 
-	// Reference accounting, finalized while the new-id lock is still held
-	// AND under t.mu. The row must never be mutated outside the mutex:
-	// heal() copies the whole row and repoints it WITHOUT the content
-	// lock (it only takes t.mu), so a lock-free Refs++ could have a stale
-	// 0/old value written back over it — a live object swept as an orphan.
-	// Discovery background: the previous version mutated existing.Refs
-	// and read existing.Pool/Size/ETag for the Entry OUTSIDE t.mu (code
-	// review + race analysis: heal, touch, transfer all touch the row
-	// under t.mu; the Entry snapshot after unlocking could even observe
-	// a transfer repointing the pool mid-read).
-	// oldID == id (identical re-put / self-copy) replaces the key's own
-	// reference — net zero, no increment. Discovery background: the old
-	// code incremented unconditionally and skipped the release when
-	// oldID == id, inflating refs by 1 on every identical re-PUT and
-	// leaving unswept orphans.
+	o := &objRow{
+		ID:           id,
+		ContentType:  opts.ContentType,
+		StorageClass: opts.StorageClass,
+		Metadata:     opts.Metadata,
+		LastModified: now,
+		LastAccess:   now,
+	}
+	if o.StorageClass == "" {
+		o.StorageClass = "STANDARD"
+	}
+	if o.ContentType == "" {
+		o.ContentType = "application/octet-stream"
+	}
+
+	// Reference accounting and name-layer commit happen together under t.mu
+	// BEFORE releasing oldID (eliminating the concurrent 404 / crash-loss
+	// overwrite window). All SQLite writes execute before mutating in-memory
+	// maps so a DB failure never diverges memory from disk.
 	t.mu.Lock()
+	needResUpsert := !exists || oldID != id
+	var newRefs int
 	if exists && oldID != id {
 		// A refs=-1 row (refcount unknowable after an index rebuild)
 		// becomes 1: THIS key now provably references the content.
-		if existing.Refs < 0 {
-			existing.Refs = 0
+		newRefs = existing.Refs
+		if newRefs < 0 {
+			newRefs = 0
 		}
-		existing.Refs++
+		newRefs++
+		candRes := *existing
+		candRes.Refs = newRefs
+		if err := t.upsertResLocked(id, &candRes); err != nil {
+			t.mu.Unlock()
+			unlockRes()
+			return Entry{}, err
+		}
 	} else if !exists {
-		t.res[id] = existing
-	}
-	if oldID != id {
 		if err := t.upsertResLocked(id, existing); err != nil {
 			t.mu.Unlock()
 			unlockRes()
 			return Entry{}, err
 		}
+	}
+	if err := t.upsertObjLocked(fk, o); err != nil {
+		t.mu.Unlock()
+		unlockRes()
+		return Entry{}, err
+	}
+	_, bucketExists := t.buckets[bucket]
+	firstSeen := !bucketExists
+	if firstSeen {
+		if err := t.upBucketLocked(bucket, now); err != nil {
+			t.mu.Unlock()
+			unlockRes()
+			return Entry{}, err
+		}
+	}
+	// All SQLite writes succeeded; commit in-memory state.
+	if exists && oldID != id {
+		existing.Refs = newRefs
+	} else if !exists {
+		t.res[id] = existing
+	}
+	if needResUpsert {
 		t.clearDirtyResTouch(id)
+	}
+	t.idx[fk] = o
+	t.clearDirtyObjTouch(fk)
+	if firstSeen {
+		t.buckets[bucket] = now
 	}
 	// Snapshot the resource facts for the Entry INSIDE the same critical
 	// section: reading them after the unlock would race transfer/heal
@@ -919,9 +1012,9 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 		Pool:         existing.Pool,
 		Size:         existing.Size,
 		ETag:         existing.ETag,
-		ContentType:  opts.ContentType,
-		StorageClass: opts.StorageClass,
-		Metadata:     opts.Metadata,
+		ContentType:  o.ContentType,
+		StorageClass: o.StorageClass,
+		Metadata:     o.Metadata,
 		LastModified: now,
 		LastAccess:   now,
 	}
@@ -935,56 +1028,12 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 	unlockRes()
 	if oldID != "" && oldID != id {
 		if err := t.releaseContent(ctx, oldID); err != nil {
-			// The new mapping is committed below regardless; the old
-			// refcount was already decremented in memory. Failing the
-			// response now would report a write that succeeded, and the
-			// stale DB mirror is repaired by reconcileRefs at restart.
-			// Discovery background: 2026-08 review — the error was
-			// returned, turning a committed write into a spurious 500.
+			// The new mapping is already committed in memory and SQLite.
+			// Failing the response now would report a write that succeeded,
+			// and any stale refcount is repaired by reconcileRefs at restart.
 			log.Printf("tier: put %s: release old content: %v", fk, err)
 		}
 	}
-
-	o := &objRow{
-		ID:           id,
-		ContentType:  opts.ContentType,
-		StorageClass: opts.StorageClass,
-		Metadata:     opts.Metadata,
-		LastModified: now,
-		LastAccess:   now,
-	}
-	if e.StorageClass == "" {
-		e.StorageClass = "STANDARD"
-		o.StorageClass = "STANDARD"
-	}
-	if e.ContentType == "" {
-		e.ContentType = "application/octet-stream"
-		o.ContentType = "application/octet-stream"
-	}
-	t.mu.Lock()
-	t.idx[fk] = o
-	// The bucket's created timestamp is set on FIRST encounter and then
-	// frozen: rewriting it per put would drift ListBuckets' CreationDate
-	// with every write (a bucket "created" last Tuesday reporting
-	// yesterday). Discovery background: 2026-08 review, second pass —
-	// t.buckets[bucket] was refreshed (and mirrored) on every PutObject.
-	firstSeen := false
-	if _, ok := t.buckets[bucket]; !ok {
-		t.buckets[bucket] = now
-		firstSeen = true
-	}
-	if err := t.upsertObjLocked(fk, o); err != nil {
-		t.mu.Unlock()
-		return Entry{}, err
-	}
-	t.clearDirtyObjTouch(fk)
-	if firstSeen {
-		if err := t.upBucketLocked(bucket, now); err != nil {
-			t.mu.Unlock()
-			return Entry{}, err
-		}
-	}
-	t.mu.Unlock()
 	return e, nil
 }
 
@@ -1046,18 +1095,24 @@ func (t *TieredStore) releaseContent(ctx context.Context, id string) error {
 		t.mu.Unlock()
 		return nil
 	}
-	r.Refs--
-	if r.Refs > 0 {
-		err := t.upsertResLocked(id, r)
+	newRefs := r.Refs - 1
+	if newRefs > 0 {
+		cand := *r
+		cand.Refs = newRefs
+		if err := t.upsertResLocked(id, &cand); err != nil {
+			t.mu.Unlock()
+			return err
+		}
+		r.Refs = newRefs
+		t.mu.Unlock()
+		return nil
+	}
+	if err := t.delResLocked(id); err != nil {
 		t.mu.Unlock()
 		return err
 	}
 	delete(t.res, id)
 	t.clearDirtyResTouch(id)
-	if err := t.delResLocked(id); err != nil {
-		t.mu.Unlock()
-		return err
-	}
 	t.mu.Unlock()
 	t.sweepAll(ctx, id)
 	return nil
@@ -1142,14 +1197,14 @@ func (t *TieredStore) sweepOrphans(ctx context.Context) {
 			unlock()
 			continue
 		}
-		delete(t.res, id)
-		t.clearDirtyResTouch(id)
 		if err := t.delResLocked(id); err != nil {
 			t.mu.Unlock()
 			unlock()
 			log.Printf("tier: orphan %s: %v", shortID(id), err)
 			continue
 		}
+		delete(t.res, id)
+		t.clearDirtyResTouch(id)
 		t.mu.Unlock()
 		t.sweepAll(ctx, id) // sweep under the content lock (see above)
 		unlock()
@@ -1196,14 +1251,18 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 	// old id inside the same critical section while holding the NEW id
 	// lock — refcount inflation on self-copy plus an ABBA deadlock window
 	// when two copies swap content.
+	var newRefs int
 	if oldID != id {
 		// Same refs<0 promotion rule as PutObject: after an index rebuild
 		// the refcount is unknowable (-1); this copy proves one reference.
-		if cur.Refs < 0 {
-			cur.Refs = 0
+		newRefs = cur.Refs
+		if newRefs < 0 {
+			newRefs = 0
 		}
-		cur.Refs++
-		if err := t.upsertResLocked(id, cur); err != nil {
+		newRefs++
+		candRes := *cur
+		candRes.Refs = newRefs
+		if err := t.upsertResLocked(id, &candRes); err != nil {
 			t.mu.Unlock()
 			unlockRes()
 			return Entry{}, err
@@ -1236,24 +1295,29 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 		e.ContentType = "application/octet-stream"
 		o.ContentType = "application/octet-stream"
 	}
-	t.idx[fk] = o
-	firstSeen := false
-	if _, ok := t.buckets[dstBucket]; !ok {
-		t.buckets[dstBucket] = now
-		firstSeen = true
-	}
 	if err := t.upsertObjLocked(fk, o); err != nil {
 		t.mu.Unlock()
 		unlockRes()
 		return Entry{}, err
 	}
-	t.clearDirtyObjTouch(fk)
+	_, dstBucketExists := t.buckets[dstBucket]
+	firstSeen := !dstBucketExists
 	if firstSeen {
 		if err := t.upBucketLocked(dstBucket, now); err != nil {
 			t.mu.Unlock()
 			unlockRes()
 			return Entry{}, err
 		}
+	}
+	// All SQLite writes succeeded; commit in-memory state.
+	if oldID != id {
+		cur.Refs = newRefs
+		t.clearDirtyResTouch(id)
+	}
+	t.idx[fk] = o
+	t.clearDirtyObjTouch(fk)
+	if firstSeen {
+		t.buckets[dstBucket] = now
 	}
 	t.mu.Unlock()
 
@@ -1415,12 +1479,12 @@ func (t *TieredStore) DeleteObject(ctx context.Context, bucket, key string) erro
 		return nil // S3 delete is idempotent
 	}
 	id := o.ID
-	delete(t.idx, fk)
-	t.clearDirtyObjTouch(fk)
 	if err := t.delObjLocked(fk); err != nil {
 		t.mu.Unlock()
 		return err
 	}
+	delete(t.idx, fk)
+	t.clearDirtyObjTouch(fk)
 	t.mu.Unlock()
 
 	// Name layer is gone; drop the content reference under the content-id
@@ -1566,12 +1630,11 @@ func (t *TieredStore) FlushTouches() {
 
 	t.mu.RLock()
 	db := t.db
+	t.mu.RUnlock()
 	if db == nil {
-		t.mu.RUnlock()
 		return
 	}
 	err := flushTouchesTx(db, objs, ress)
-	t.mu.RUnlock()
 	if err != nil {
 		log.Printf("tier: flush touches: %v", err)
 		t.requeueTouches(objs, ress)
@@ -1780,11 +1843,18 @@ func (t *TieredStore) CreateBucket(ctx context.Context, bucket string) error {
 		}
 	}
 	t.mu.Lock()
+	if _, exists := t.buckets[bucket]; exists {
+		t.mu.Unlock()
+		return store.ErrBucketExists
+	}
 	created := t.now()
+	if err := t.upBucketLocked(bucket, created); err != nil {
+		t.mu.Unlock()
+		return err
+	}
 	t.buckets[bucket] = created
-	err := t.upBucketLocked(bucket, created)
 	t.mu.Unlock()
-	return err
+	return nil
 }
 
 // HeadBucket reports whether the bucket exists.
@@ -1816,10 +1886,13 @@ func (t *TieredStore) DeleteBucket(ctx context.Context, bucket string) error {
 		t.mu.Unlock()
 		return store.ErrNotEmpty
 	}
+	if err := t.delBucketLocked(bucket); err != nil {
+		t.mu.Unlock()
+		return err
+	}
 	delete(t.buckets, bucket)
-	err := t.delBucketLocked(bucket)
 	t.mu.Unlock()
-	return err
+	return nil
 }
 
 // Close stops all background goroutines (migration loop, control watcher,

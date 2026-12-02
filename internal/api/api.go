@@ -38,6 +38,7 @@ type Server struct {
 	// failure mode, so the limit is enforced per object AND per part AND
 	// on multipart complete (assembled total).
 	maxObjectBytes int64
+	noAuth         bool
 	access         AccessConfig
 	webhooks       []WebhookConfig
 	webhookDisp    *webhookDispatcher
@@ -60,6 +61,11 @@ func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDi
 		maxObjectBytes: maxObjectBytes,
 		webhookDisp:    newWebhookDispatcher(),
 	}, nil
+}
+
+// SetNoAuth enables or disables explicit no-auth mode (CI/self-test only).
+func (s *Server) SetNoAuth(enabled bool) {
+	s.noAuth = enabled
 }
 
 // Close shuts down background API workers (such as webhook delivery).
@@ -139,7 +145,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
-			_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy"}`))
+			if s.noAuth {
+				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":true}`))
+			} else {
+				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":false}`))
+			}
 		}
 		return
 	}
@@ -163,7 +173,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 
 	// Anonymous public-read buckets/prefixes allow GET/HEAD without SigV4,
 	// excluding ListMultipartUploads (?uploads).
-	if s.isPublicReadAllowed(r.Method, bucket, key) &&
+	if !s.noAuth && s.isPublicReadAllowed(r.Method, bucket, key) &&
 		!(key == "" && r.URL.Query().Has("uploads")) &&
 		r.Header.Get("Authorization") == "" &&
 		r.URL.Query().Get("X-Amz-Algorithm") == "" {
@@ -176,23 +186,35 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		return
 	}
 
-	// Authentication is required for everything else.
-	ak, ok := verifySigV4(r, s.creds, s.now())
-	if !ok {
-		log.Printf("api: auth rejected %s %s ak=%q ip=%s rid=%s",
-			r.Method, r.URL.RequestURI(), claimedAK(r), hostOnly(r.RemoteAddr), requestID)
-		writeError(w, r, &s3Err{
-			status:  http.StatusForbidden,
-			code:    "SignatureDoesNotMatch",
-			message: "The request signature we calculated does not match the signature you provided. Check your key and signing method.",
-		}, requestID)
-		return
-	}
+	var ak string
+	if !s.noAuth {
+		// Authentication is required for everything else.
+		var ok bool
+		ak, ok = verifySigV4(r, s.creds, s.now())
+		if !ok {
+			log.Printf("api: auth rejected %s %s ak=%q ip=%s rid=%s",
+				r.Method, r.URL.RequestURI(), claimedAK(r), hostOnly(r.RemoteAddr), requestID)
+			writeError(w, r, &s3Err{
+				status:  http.StatusForbidden,
+				code:    "SignatureDoesNotMatch",
+				message: "The request signature we calculated does not match the signature you provided. Check your key and signing method.",
+			}, requestID)
+			return
+		}
 
-	// Multi-tenant / prefix-level credential authorization.
-	if perr := s.checkCredPolicy(ak, r.Method, bucket, key); perr != nil {
-		writeError(w, r, perr, requestID)
-		return
+		// Multi-tenant / prefix-level credential authorization.
+		// POST /<bucket>?delete carries target keys in its XML body, so only
+		// enforce non-ReadOnly and bucket-level access here and delegate
+		// per-key allowed_prefixes checks to handleDeleteObjects.
+		if r.Method == http.MethodPost && bucket != "" && key == "" && r.URL.Query().Has("delete") {
+			if perr := s.checkBulkDeletePolicy(ak, bucket); perr != nil {
+				writeError(w, r, perr, requestID)
+				return
+			}
+		} else if perr := s.checkCredPolicy(ak, r.Method, bucket, key); perr != nil {
+			writeError(w, r, perr, requestID)
+			return
+		}
 	}
 
 	// Service level (no bucket in the target): ListBuckets.

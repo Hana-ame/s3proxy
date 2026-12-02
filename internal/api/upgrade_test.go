@@ -70,9 +70,24 @@ func TestUpgradeHealthzIsUnauthenticated(t *testing.T) {
 	if got := resp.Header.Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
 		t.Fatalf("healthz content-type = %q", got)
 	}
-	want := `{"ok":true,"service":"s3-proxy"}`
-	if body != want {
-		t.Fatalf("healthz body = %q, want %q", body, want)
+	// /healthz 现在显式上报 no_auth（S3_NO_AUTH 派生）。按字段断言而不是比对整串：
+	// 既允许后续加字段，又能钉住"默认必须为 false"这条安全边界。
+	var payload struct {
+		OK      bool   `json:"ok"`
+		Service string `json:"service"`
+		NoAuth  *bool  `json:"no_auth"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("healthz body is not valid JSON: %q (%v)", body, err)
+	}
+	if !payload.OK || payload.Service != "s3-proxy" {
+		t.Fatalf("healthz body = %q, want ok=true service=s3-proxy", body)
+	}
+	if payload.NoAuth == nil {
+		t.Fatalf("healthz body = %q, want explicit no_auth flag", body)
+	}
+	if *payload.NoAuth {
+		t.Fatalf("healthz body = %q, want no_auth=false by default", body)
 	}
 	// The probe must not leak credentials or configuration.
 	if strings.Contains(body, testSK) || strings.Contains(body, "secret") {

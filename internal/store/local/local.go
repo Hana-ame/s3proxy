@@ -609,19 +609,36 @@ func (s *Store) RemoveStaleTemps(age time.Duration) error {
 	})
 }
 
+// stripKnownExtAndMeta removes a trailing .meta.json sidecar suffix and any
+// known content-type extension so the bare staging nonce / content id remains.
+func stripKnownExtAndMeta(s string) string {
+	s = strings.TrimSuffix(s, store.MetaSuffix)
+	for _, ext := range knownContentExts {
+		if strings.HasSuffix(s, ext) {
+			s = strings.TrimSuffix(s, ext)
+			break
+		}
+	}
+	return s
+}
+
 // stripTempNonce removes the ".<rand>.tmp" suffix created by os.CreateTemp
-// (or a plain ".tmp") so store.IsTierTmpName matches both forms.
+// (or a plain ".tmp") and any known content extension / ".meta.json" suffix
+// so store.IsTierTmpName matches all local staging file forms.
 func stripTempNonce(name string) string {
 	if strings.HasSuffix(name, store.TmpSuffix) {
 		noTmp := strings.TrimSuffix(name, store.TmpSuffix)
+		if cand := stripKnownExtAndMeta(noTmp); store.IsTierTmpName(cand) {
+			return cand
+		}
 		if idx := strings.LastIndex(noTmp, "."); idx > 0 {
-			cand := noTmp[:idx]
+			cand := stripKnownExtAndMeta(noTmp[:idx])
 			if store.IsTierTmpName(cand) {
 				return cand
 			}
 		}
 	}
-	return name
+	return stripKnownExtAndMeta(name)
 }
 
 // Rename moves an object to another key within the same root. The tier
