@@ -462,16 +462,21 @@ func (c *clock) advance(d time.Duration) {
 }
 
 func TestUnimplementedSubresourcesReturn501(t *testing.T) {
-	srv := newTestServer(t)
+	ts, _, _ := newTestServer(t, "hot", "cold", tier.Config{Hot: "hot", Cold: []string{"cold"}})
+	if resp := doSigned(t, "PUT", ts.URL+"/testbucket", nil, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("create bucket: %d", resp.StatusCode)
+	}
+
+	// GET ?versioning 也走同一个 NotImplemented 门禁（api.go 在 serveBucket 之前统一拦截），
+	// 所以 serveBucket 里那段 200 Suspended 的 versioning 分支实际不可达。
 	for _, sub := range []string{"acl", "versioning", "lifecycle", "cors", "tagging"} {
-		req := httptest.NewRequest(http.MethodGet, "/testbucket?"+sub, nil)
-		rec := httptest.NewRecorder()
-		srv.ServeHTTP(rec, req)
-		if rec.Code != http.StatusNotImplemented {
-			t.Fatalf("subresource ?%s expected 501 NotImplemented, got %d (%s)", sub, rec.Code, rec.Body.String())
+		resp := doSigned(t, "GET", ts.URL+"/testbucket?"+sub, nil, nil)
+		body := readAll(t, resp)
+		if resp.StatusCode != http.StatusNotImplemented {
+			t.Fatalf("subresource ?%s expected 501 NotImplemented, got %d (%s)", sub, resp.StatusCode, body)
 		}
-		if !strings.Contains(rec.Body.String(), "NotImplemented") {
-			t.Fatalf("subresource ?%s body missing NotImplemented code: %s", sub, rec.Body.String())
+		if !strings.Contains(body, "NotImplemented") {
+			t.Fatalf("subresource ?%s body missing NotImplemented code: %s", sub, body)
 		}
 	}
 }
