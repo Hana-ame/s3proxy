@@ -293,3 +293,32 @@ func TestRemoveStaleTempsFinalizedStaging(t *testing.T) {
 		t.Fatalf("bucket \"tmp\" object damaged: %v", err)
 	}
 }
+
+func TestV6LockRemoveStaleTempsWithExtension(t *testing.T) {
+	dir := t.TempDir()
+	st, err := New("local", dir)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tmpDir := filepath.Join(dir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Staging file with content-type extension leftover must be swept by RemoveStaleTemps
+	// 真实形态是 "<64hex>.<ext>.tmp"：stripTempNonce 先去掉 .tmp，
+	// stripKnownExtAndMeta 再去掉 .png，最后露出 64 位 content id。
+	// 旧用例里的 ".tmp-1234" 既不是 os.CreateTemp 也不是本池的 staging 约定，
+	// 从来就不可能被扫掉。
+	stale := filepath.Join(tmpDir, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png.tmp")
+	if err := os.WriteFile(stale, []byte("leftover"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(stale, old, old)
+	if err := st.RemoveStaleTemps(24 * time.Hour); err != nil {
+		t.Fatalf("RemoveStaleTemps: %v", err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("expected extension-bearing staging leftover %s to be removed", stale)
+	}
+}
