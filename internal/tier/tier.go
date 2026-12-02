@@ -12,6 +12,7 @@ import (
 	"hash"
 	"io"
 	"log"
+	_ "modernc.org/sqlite" // pure-Go SQLite, no cgo
 	"os"
 	"path/filepath"
 	"s3proxy/internal/store"
@@ -19,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	_ "modernc.org/sqlite" // pure-Go SQLite, no cgo
 )
 
 // Entry is the aggregate view the frontend consumes: per-key metadata from
@@ -186,6 +186,43 @@ func openDB(path string) (*sql.DB, error) {
 }
 
 const schemaSQL = `
+CREATE TABLE IF NOT EXISTS objects (
+  fk            TEXT PRIMARY KEY,
+  id            TEXT NOT NULL,
+  content_type  TEXT NOT NULL DEFAULT '',
+  storage_class TEXT NOT NULL DEFAULT '',
+  metadata      TEXT NOT NULL DEFAULT '',
+  last_modified TEXT NOT NULL,
+  last_access   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS resources (
+  id            TEXT PRIMARY KEY,
+  pool          TEXT NOT NULL,
+  refs          INTEGER NOT NULL,
+  size          INTEGER NOT NULL,
+  etag          TEXT NOT NULL DEFAULT '',
+  last_modified TEXT NOT NULL,
+  last_access   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS buckets (
+  bucket  TEXT PRIMARY KEY,
+  created TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commands (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  verb TEXT NOT NULL,
+  arg  TEXT NOT NULL DEFAULT ''
+);
+CREATE VIEW IF NOT EXISTS v_cold_status AS
+SELECT id, pool, refs, size, etag,
+       last_modified, last_access,
+       CAST(strftime('%s','now') AS INTEGER)
+         - CAST(strftime('%s', last_access) AS INTEGER) AS idle_seconds
+FROM resources;`
 
 // New creates the tiered store. The index lives in the SQLite file at
 // statePath. If the file is missing or unreadable (corrupt), the content
