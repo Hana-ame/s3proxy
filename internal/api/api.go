@@ -158,6 +158,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		s.handleCORS(w, r, requestID)
 		return
 	}
+	s.applyCORSHeaders(w, r)
 
 	bucket, key, err := parseTarget(r, s.baseHost)
 	if err != nil {
@@ -392,10 +393,24 @@ func (s *Server) handleCORS(w http.ResponseWriter, r *http.Request, requestID st
 		method = r.Method
 	}
 	h.Set("Access-Control-Allow-Origin", origin)
+	h.Add("Vary", "Origin")
 	h.Set("Access-Control-Allow-Methods", "GET, PUT, HEAD, DELETE, POST, OPTIONS")
 	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, x-amz-content-sha256, x-amz-date, x-amz-copy-source, x-amz-meta-*")
 	h.Set("Access-Control-Max-Age", "3600")
 	w.WriteHeader(http.StatusOK)
+}
+
+
+// applyCORSHeaders attaches CORS headers to non-OPTIONS responses when Origin is present.
+func (s *Server) applyCORSHeaders(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Add("Vary", "Origin")
+	h.Set("Access-Control-Expose-Headers", "ETag, x-amz-request-id")
 }
 
 // requestLocation builds the object Location URL used by multipart complete,
