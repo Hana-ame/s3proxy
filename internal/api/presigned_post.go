@@ -167,7 +167,8 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 	}
 	dateStr := fields["x-amz-date"]
 	signingTime, err := time.Parse(iso8601Basic, dateStr)
-	if err != nil || date != signingTime.UTC().Format(yyyymmdd) || absDur(s.now().Sub(signingTime)) > timeSkewWindow {
+	// Presigned POST lifetime is governed by policy.Expiration (up to 7 days), not header +/-15m skew
+	if err != nil || date != signingTime.UTC().Format(yyyymmdd) || s.now().Sub(signingTime) > time.Duration(maxPresignExpires)*time.Second || signingTime.Sub(s.now()) > timeSkewWindow {
 		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid or expired x-amz-date."}, requestID)
 		return
 	}
