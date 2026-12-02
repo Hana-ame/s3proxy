@@ -400,7 +400,6 @@ func (s *Server) handleCORS(w http.ResponseWriter, r *http.Request, requestID st
 	w.WriteHeader(http.StatusOK)
 }
 
-
 // applyCORSHeaders attaches CORS headers to non-OPTIONS responses when Origin is present.
 func (s *Server) applyCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
