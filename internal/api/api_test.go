@@ -460,3 +460,18 @@ func (c *clock) advance(d time.Duration) {
 	defer c.mu.Unlock()
 	c.t = c.t.Add(d)
 }
+
+func TestUnimplementedSubresourcesReturn501(t *testing.T) {
+	srv := newTestServer(t)
+	for _, sub := range []string{"acl", "versioning", "lifecycle", "cors", "tagging"} {
+		req := httptest.NewRequest(http.MethodGet, "/testbucket?"+sub, nil)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotImplemented {
+			t.Fatalf("subresource ?%s expected 501 NotImplemented, got %d (%s)", sub, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "NotImplemented") {
+			t.Fatalf("subresource ?%s body missing NotImplemented code: %s", sub, rec.Body.String())
+		}
+	}
+}

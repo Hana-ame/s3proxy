@@ -178,6 +178,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		r.Header.Get("Authorization") == "" &&
 		r.URL.Query().Get("X-Amz-Algorithm") == "" {
 		q := r.URL.Query()
+		if sub := unimplementedSubresource(q); sub != "" {
+			writeError(w, r, &s3Err{
+				status:  http.StatusNotImplemented,
+				code:    "NotImplemented",
+				message: fmt.Sprintf("The S3 subresource %q is not implemented by this server.", sub),
+			}, requestID)
+			return
+		}
 		if key == "" {
 			s.serveBucket(w, r, requestID, "", bucket, q)
 		} else {
@@ -232,6 +240,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 	}
 
 	q := r.URL.Query()
+	if sub := unimplementedSubresource(q); sub != "" {
+		writeError(w, r, &s3Err{
+			status:  http.StatusNotImplemented,
+			code:    "NotImplemented",
+			message: fmt.Sprintf("The S3 subresource %q is not implemented by this server.", sub),
+		}, requestID)
+		return
+	}
 	if key == "" {
 		s.serveBucket(w, r, requestID, ak, bucket, q)
 		return
@@ -398,4 +414,19 @@ func requestLocation(r *http.Request, bucket, key string) string {
 		host = r.URL.Host
 	}
 	return scheme + "://" + host + "/" + url.PathEscape(bucket) + "/" + url.PathEscape(key)
+}
+
+var unsupportedS3Subresources = []string{
+	"acl", "versioning", "lifecycle", "cors", "policy", "tagging",
+	"encryption", "replication", "logging", "notification", "website",
+	"accelerate", "requestPayment", "object-lock", "legal-hold", "retention",
+}
+
+func unimplementedSubresource(q url.Values) string {
+	for _, name := range unsupportedS3Subresources {
+		if q.Has(name) {
+			return name
+		}
+	}
+	return ""
 }
