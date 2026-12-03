@@ -51,8 +51,12 @@ func (t *TieredStore) StartAdminUDS(ctx context.Context, sockPath string) error 
 	if sockPath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
-		return fmt.Errorf("admin uds mkdir %s: %w", filepath.Dir(sockPath), err)
+	sockDir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return fmt.Errorf("admin uds mkdir %s: %w", sockDir, err)
+	}
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		return fmt.Errorf("admin uds chmod dir %s: %w", sockDir, err)
 	}
 	if _, statErr := os.Stat(sockPath); statErr == nil {
 		// Probe whether an active instance is already listening before removing.
