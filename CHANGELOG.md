@@ -1,5 +1,9 @@
 # s3proxy 安全与一致性整改 Changelog
 
+## v1.0.2-admin-uds-dir-0700 (2026-12-03)
+
+- `internal/tier/admin_uds.go`：`StartAdminUDS` 在 `net.Listen("unix", sockPath)` 之前显式对 `sockDir` 执行 `os.Chmod(sockDir, 0o700)`，消除已存在目录的 UDS 创建权限竞争窗口（详见 `changelog/v1.0.2-admin-uds-dir-0700.md`）。
+
 ## v1.0.1-remediation
 
 ### 1. 要求（Requirements）
