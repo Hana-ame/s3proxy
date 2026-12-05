@@ -79,6 +79,38 @@ jobs:
             echo "ok $name"
           done
 
+      # 审计结论的定点锁：CORS 白名单/元数据头回显、云厂商 IMDS 与多播 SSRF 判定、
+      # 以及"索引写失败不得污染内存行"。go test ./... 全绿不代表这几条还在，
+      # 被删掉或被改宽都会静默通过，所以按名字逐个 grep。
+      - name: Audit lock tests (IMDS, CORS allowlist, DB-error memory consistency)
+        run: |
+          set -euo pipefail
+          go test -race -count=1 \
+            -run 'TestWebhookSSRFAlibabaIMDSAndMulticast|TestCORSAllowlistRejectsForeignOrigin|TestCORSAllowlistWildcard|TestCORSPreflightEchoesRequestedMetadataHeaders' \
+            -v ./internal/api/ | tee /tmp/audit-api.tests
+          for name in \
+            TestWebhookSSRFAlibabaIMDSAndMulticast \
+            TestCORSAllowlistRejectsForeignOrigin \
+            TestCORSAllowlistWildcard \
+            TestCORSPreflightEchoesRequestedMetadataHeaders
+          do
+            if ! grep -q -- "--- PASS: $name" /tmp/audit-api.tests; then
+              echo "MISSING or FAILED: $name"
+              exit 1
+            fi
+            echo "ok $name"
+          done
+          go test -race -count=1 \
+            -run 'TestTransferKeepsMemoryPoolWhenIndexWriteFails|TestReconcileRefsKeepsMemoryRowWhenIndexWriteFails' \
+            -v ./internal/tier/ | tee /tmp/audit-tier.tests
+          for name in TestTransferKeepsMemoryPoolWhenIndexWriteFails TestReconcileRefsKeepsMemoryRowWhenIndexWriteFails; do
+            if ! grep -q -- "--- PASS: $name" /tmp/audit-tier.tests; then
+              echo "MISSING or FAILED: $name"
+              exit 1
+            fi
+            echo "ok $name"
+          done
+
       - name: Build
         run: go build ./...
 
