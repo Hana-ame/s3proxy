@@ -37,9 +37,9 @@ type Server struct {
 	// assets behind a CF-tunneled cold pool made oversized writes a real
 	// failure mode, so the limit is enforced per object AND per part AND
 	// on multipart complete (assembled total).
-	maxObjectBytes int64
-	noAuth         bool
-	access         AccessConfig
+	maxObjectBytes     int64
+	noAuth             bool
+	access             AccessConfig
 	webhooks           []WebhookConfig
 	webhookDisp        *webhookDispatcher
 	corsAllowedOrigins []string
