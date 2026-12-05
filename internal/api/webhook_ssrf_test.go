@@ -24,3 +24,12 @@ func TestWebhookAllowPrivateStillBlocksMetadataIP(t *testing.T) {
 		t.Fatalf("expected metadata IP to be blocked when rejectMetadataIPs=true, rejectPrivateIPs=false; got err=%v", err)
 	}
 }
+
+func TestWebhookSSRFAlibabaIMDSAndMulticast(t *testing.T) {
+	if !isMetadataIP(net.ParseIP("100.100.100.200")) {
+		t.Fatal("expected Alibaba Cloud IMDS 100.100.100.200 to be classified as metadata IP")
+	}
+	if !isPrivateOrLoopbackIP(net.ParseIP("224.0.0.1")) {
+		t.Fatal("expected multicast 224.0.0.1 to be blocked by isPrivateOrLoopbackIP")
+	}
+}

@@ -91,10 +91,12 @@ func (t *TieredStore) reconcileRefs() error {
 		if r.Refs < 0 {
 			if want > 0 {
 				log.Printf("tier: reconcile refs %s: %d -> %d", shortID(id), r.Refs, want)
-				r.Refs = want
-				if err := t.upsertResLocked(id, r); err != nil {
+				cand := *r
+				cand.Refs = want
+				if err := t.upsertResLocked(id, &cand); err != nil {
 					return err
 				}
+				r.Refs = want
 			}
 			continue
 		}
@@ -102,10 +104,12 @@ func (t *TieredStore) reconcileRefs() error {
 			continue
 		}
 		log.Printf("tier: reconcile refs %s: %d -> %d", shortID(id), r.Refs, want)
-		r.Refs = want
-		if err := t.upsertResLocked(id, r); err != nil {
+		cand := *r
+		cand.Refs = want
+		if err := t.upsertResLocked(id, &cand); err != nil {
 			return err
 		}
+		r.Refs = want
 	}
 	return nil
 }
@@ -188,8 +192,12 @@ func (t *TieredStore) heal(ctx context.Context, id string) (*resRow, error) {
 			t.mu.Lock()
 			live, ok := t.res[id]
 			if ok {
-				live.Pool = p.Name()
-				err := t.upsertResLocked(id, live)
+				cand := *live
+				cand.Pool = p.Name()
+				err := t.upsertResLocked(id, &cand)
+				if err == nil {
+					live.Pool = cand.Pool
+				}
 				snap := *live
 				t.mu.Unlock()
 				return &snap, err

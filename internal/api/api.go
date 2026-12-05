@@ -40,8 +40,9 @@ type Server struct {
 	maxObjectBytes int64
 	noAuth         bool
 	access         AccessConfig
-	webhooks       []WebhookConfig
-	webhookDisp    *webhookDispatcher
+	webhooks           []WebhookConfig
+	webhookDisp        *webhookDispatcher
+	corsAllowedOrigins []string
 }
 
 // New wires the frontend to a tiered store. stateDir hosts transient upload
@@ -379,31 +380,65 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
-// handleCORS answers preflight/per-request CORS permissively so browser
-// presigned-URL access works out of the box.
+// SetCORSAllowedOrigins restricts CORS reflection to an explicit list of allowed origins.
+// When empty, CORS falls back to permissive reflection for backward compatibility.
+func (s *Server) SetCORSAllowedOrigins(origins []string) {
+	cleaned := make([]string, 0, len(origins))
+	for _, o := range origins {
+		if v := strings.TrimSpace(o); v != "" {
+			cleaned = append(cleaned, v)
+		}
+	}
+	s.corsAllowedOrigins = cleaned
+}
+
+func (s *Server) isCORSOriginAllowed(origin string) bool {
+	if origin == "" {
+		return false
+	}
+	if len(s.corsAllowedOrigins) == 0 {
+		return true
+	}
+	for _, allowed := range s.corsAllowedOrigins {
+		if allowed == "*" || allowed == origin {
+			return true
+		}
+	}
+	return false
+}
+
+// handleCORS answers preflight/per-request CORS requests.
 func (s *Server) handleCORS(w http.ResponseWriter, r *http.Request, requestID string) {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if !s.isCORSOriginAllowed(origin) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	h := w.Header()
-	method := r.Header.Get("Access-Control-Request-Method")
-	if method == "" {
-		method = r.Method
-	}
 	h.Set("Access-Control-Allow-Origin", origin)
 	h.Add("Vary", "Origin")
 	h.Set("Access-Control-Allow-Methods", "GET, PUT, HEAD, DELETE, POST, OPTIONS")
-	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Content-MD5, Range, x-amz-content-sha256, x-amz-date, x-amz-copy-source, x-amz-meta-*")
+	allowedHeaders := []string{
+		"Authorization", "Content-Type", "Content-MD5", "Range",
+		"x-amz-content-sha256", "x-amz-date", "x-amz-copy-source",
+	}
+	// Fetch/CORS does not support prefix wildcards like "x-amz-meta-*";
+	// explicitly echo any requested x-amz-meta-* headers instead.
+	for _, raw := range strings.Split(r.Header.Get("Access-Control-Request-Headers"), ",") {
+		hdr := strings.TrimSpace(raw)
+		if strings.HasPrefix(strings.ToLower(hdr), "x-amz-meta-") {
+			allowedHeaders = append(allowedHeaders, hdr)
+		}
+	}
+	h.Set("Access-Control-Allow-Headers", strings.Join(allowedHeaders, ", "))
 	h.Set("Access-Control-Max-Age", "3600")
 	w.WriteHeader(http.StatusOK)
 }
 
-// applyCORSHeaders attaches CORS headers to non-OPTIONS responses when Origin is present.
+// applyCORSHeaders attaches CORS headers to non-OPTIONS responses when Origin is allowed.
 func (s *Server) applyCORSHeaders(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if !s.isCORSOriginAllowed(origin) {
 		return
 	}
 	h := w.Header()

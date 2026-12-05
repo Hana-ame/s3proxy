@@ -391,14 +391,18 @@ func (t *TieredStore) transfer(ctx context.Context, id string, from, to store.St
 		}
 		return nil
 	}
-	cur.Pool = to.Name()
+	cand := *cur
+	cand.Pool = to.Name()
 	if info.Size > 0 {
-		cur.Size = info.Size
+		cand.Size = info.Size
 	}
-	if cur.ETag == "" && info.ETag != "" {
-		cur.ETag = info.ETag
+	if cand.ETag == "" && info.ETag != "" {
+		cand.ETag = info.ETag
 	}
-	err = t.upsertResLocked(id, cur)
+	err = t.upsertResLocked(id, &cand)
+	if err == nil {
+		*cur = cand
+	}
 	t.mu.Unlock()
 	if err != nil {
 		return err

@@ -67,7 +67,7 @@ func isPrivateOrLoopbackIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() {
+	if ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsMulticast() {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
@@ -85,8 +85,8 @@ func isMetadataIP(ip net.IP) bool {
 	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
-	// AWS IPv6 IMDS address fd00:ec2::254
-	if ip.Equal(net.ParseIP("fd00:ec2::254")) {
+	// AWS IPv6 IMDS (fd00:ec2::254) & Alibaba Cloud IMDS (100.100.100.200)
+	if ip.Equal(net.ParseIP("fd00:ec2::254")) || ip.Equal(net.ParseIP("100.100.100.200")) {
 		return true
 	}
 	return false
