@@ -92,6 +92,20 @@ func isMetadataIP(ip net.IP) bool {
 	return false
 }
 
+// checkWebhookPeerIP 是出站 webhook 的唯一 SSRF 判定入口：metadata 规则先于
+// private 规则，因为云厂商元数据地址（169.254.169.254、fd00:ec2::254、
+// 100.100.100.200）并不属于 RFC1918 私网段 —— 只开 allow_private_ips 时也必须
+// 拦住它们。抽成独立函数是为了让两条规则的组合可单独单测，而不必真的去拨号。
+func checkWebhookPeerIP(ip net.IP, rejectMetadataIPs, rejectPrivateIPs bool) error {
+	if rejectMetadataIPs && isMetadataIP(ip) {
+		return errors.New("webhook target resolves to blocked metadata/link-local IP")
+	}
+	if rejectPrivateIPs && isPrivateOrLoopbackIP(ip) {
+		return errors.New("webhook target resolves to blocked private/loopback IP")
+	}
+	return nil
+}
+
 func newWebhookHTTPClient(rejectMetadataIPs, rejectPrivateIPs bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   5 * time.Second,
@@ -114,11 +128,8 @@ func newWebhookHTTPClient(rejectMetadataIPs, rejectPrivateIPs bool) *http.Client
 				return nil, err
 			}
 			for _, ipAddr := range ips {
-				if rejectMetadataIPs && isMetadataIP(ipAddr.IP) {
-					return nil, errors.New("webhook target resolves to blocked metadata/link-local IP")
-				}
-				if rejectPrivateIPs && isPrivateOrLoopbackIP(ipAddr.IP) {
-					return nil, errors.New("webhook target resolves to blocked private/loopback IP")
+				if err := checkWebhookPeerIP(ipAddr.IP, rejectMetadataIPs, rejectPrivateIPs); err != nil {
+					return nil, err
 				}
 			}
 			var lastErr error

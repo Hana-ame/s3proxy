@@ -98,6 +98,12 @@ type config struct {
 	PublicReadBuckets  []string            `json:"public_read_buckets,omitempty"`
 	PublicReadPrefixes []string            `json:"public_read_prefixes,omitempty"`
 	Webhooks           []api.WebhookConfig `json:"webhooks,omitempty"`
+
+	// CORSAllowedOrigins restricts which Origins get reflected back in CORS
+	// responses. Empty keeps the historic permissive reflection (browser
+	// presigned-URL access out of the box); set it to pin the stack to the
+	// workshop's own origin. "*" restores reflection for any Origin.
+	CORSAllowedOrigins []string `json:"cors_allowed_origins,omitempty"`
 }
 
 func loadConfig(path string) (config, error) {
@@ -130,6 +136,18 @@ func loadConfig(path string) (config, error) {
 	}
 	if envNoAuth := strings.TrimSpace(strings.ToLower(os.Getenv("S3_NO_AUTH"))); envNoAuth == "true" || envNoAuth == "1" {
 		cfg.NoAuth = true
+	}
+	// S3_CORS_ALLOWED_ORIGINS is a comma-separated override, mirroring the
+	// S3_NO_AUTH precedent: container deployments can pin CORS without
+	// templating the JSON config.
+	if raw := strings.TrimSpace(os.Getenv("S3_CORS_ALLOWED_ORIGINS")); raw != "" {
+		origins := make([]string, 0, 4)
+		for _, part := range strings.Split(raw, ",") {
+			if v := strings.TrimSpace(part); v != "" {
+				origins = append(origins, v)
+			}
+		}
+		cfg.CORSAllowedOrigins = origins
 	}
 	return cfg, nil
 }
@@ -323,6 +341,7 @@ func main() {
 		PublicReadPrefixes: cfg.PublicReadPrefixes,
 	})
 	handler.SetWebhooks(cfg.Webhooks)
+	handler.SetCORSAllowedOrigins(cfg.CORSAllowedOrigins)
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,
