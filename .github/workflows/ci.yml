@@ -80,19 +80,22 @@ jobs:
           done
 
       # 审计结论的定点锁：CORS 白名单/元数据头回显、云厂商 IMDS 与多播 SSRF 判定、
-      # 以及"索引写失败不得污染内存行"。go test ./... 全绿不代表这几条还在，
-      # 被删掉或被改宽都会静默通过，所以按名字逐个 grep。
-      - name: Audit lock tests (IMDS, CORS allowlist, DB-error memory consistency)
+      # "索引写失败不得污染内存行"，以及 XML 请求体上限与 SHA-256 校验不得被静默跳过。
+      # go test ./... 全绿不代表这几条还在，被删掉或被改宽都会静默通过，所以按名字逐个 grep。
+      - name: Audit lock tests (IMDS, CORS allowlist, DB-error memory consistency, XML body cap)
         run: |
           set -euo pipefail
           go test -race -count=1 \
-            -run 'TestWebhookSSRFAlibabaIMDSAndMulticast|TestCORSAllowlistRejectsForeignOrigin|TestCORSAllowlistWildcard|TestCORSPreflightEchoesRequestedMetadataHeaders' \
+            -run 'TestWebhookSSRFAlibabaIMDSAndMulticast|TestCORSAllowlistRejectsForeignOrigin|TestCORSAllowlistWildcard|TestCORSPreflightEchoesRequestedMetadataHeaders|TestDeleteObjects' \
             -v ./internal/api/ | tee /tmp/audit-api.tests
           for name in \
             TestWebhookSSRFAlibabaIMDSAndMulticast \
             TestCORSAllowlistRejectsForeignOrigin \
             TestCORSAllowlistWildcard \
-            TestCORSPreflightEchoesRequestedMetadataHeaders
+            TestCORSPreflightEchoesRequestedMetadataHeaders \
+            TestDeleteObjectsOversizeBodyRejectedExplicitly \
+            TestDeleteObjectsDigestStillVerifiedUnderLimit \
+            TestDeleteObjectsAtUnderCapStillWorks
           do
             if ! grep -q -- "--- PASS: $name" /tmp/audit-api.tests; then
               echo "MISSING or FAILED: $name"

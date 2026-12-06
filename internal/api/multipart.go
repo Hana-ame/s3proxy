@@ -839,7 +839,8 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 		writeError(w, r, serr, requestID)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(verifiedBody, 2<<20))
+	const maxXMLBodyBytes = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(verifiedBody, maxXMLBodyBytes+1))
 	if err != nil {
 		var shaErr errSHA256Mismatch
 		if errors.As(err, &shaErr) {
@@ -851,6 +852,14 @@ func (s *Server) handleCompleteMultipart(w http.ResponseWriter, r *http.Request,
 			return
 		}
 		writeError(w, r, fmtErr("%v", err), requestID)
+		return
+	}
+	if int64(len(body)) > maxXMLBodyBytes {
+		writeError(w, r, &s3Err{
+			status:  http.StatusBadRequest,
+			code:    "MaxMessageLengthExceeded",
+			message: "Your request was too big.",
+		}, requestID)
 		return
 	}
 	var req completeRequest
