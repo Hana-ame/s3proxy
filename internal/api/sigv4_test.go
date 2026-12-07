@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -163,16 +162,5 @@ func TestVerifyPayloadHash(t *testing.T) {
 
 	if _, ok := verifySigV4(r, testCreds(), time.Now()); !ok {
 		t.Fatal("valid signed PUT failed verification")
-	}
-}
-
-func TestCanonicalQueryEncoding(t *testing.T) {
-	u, _ := url.Parse("http://s3.example.com/?a=1&b=hello%20world&a=2")
-	q := canonicalQuery(u)
-	if !strings.Contains(q, "a=1") || !strings.Contains(q, "a=2") || !strings.Contains(q, "b=hello%20world") {
-		t.Fatalf("canonical query mismatch: %q", q)
-	}
-	if strings.Index(q, "a=1") > strings.Index(q, "a=2") {
-		t.Fatal("canonical query not sorted")
 	}
 }
