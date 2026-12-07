@@ -240,7 +240,7 @@ func (s *Server) handleGetObject(w http.ResponseWriter, r *http.Request, request
 	q := r.URL.Query()
 	respCT := q.Get("response-content-type")
 	respCD := q.Get("response-content-disposition")
-	if (respCT != "" || respCD != "") && ak == "" && !s.noAuth {
+	if (respCT != "" || respCD != "") && !s.activeGate().AllowResponseOverrides(ak) {
 		writeError(w, r, &s3Err{
 			status:  http.StatusBadRequest,
 			code:    "InvalidRequest",

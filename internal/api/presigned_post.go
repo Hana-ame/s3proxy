@@ -1,10 +1,6 @@
 package api
 
 import (
-	"bytes"
-	"crypto/hmac"
-	"encoding/base64"
-	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -12,24 +8,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
+	"s3proxy/internal/gate"
 	"s3proxy/internal/store"
 	"s3proxy/internal/tier"
 )
 
 const maxPostFormFields = 64
-
-type postPolicyDoc struct {
-	Expiration string            `json:"expiration"`
-	Conditions []json.RawMessage `json:"conditions"`
-}
-
-type postLengthRange struct {
-	hasRange bool
-	min      int64
-	max      int64
-}
 
 type errPostRangeTooLarge struct {
 	got int64
@@ -47,16 +32,14 @@ func (e errPostRangeTooSmall) Error() string {
 	return "upload violates content-length-range (below minimum)"
 }
 
-// postRangeReader enforces content-length-range while streaming without
-// buffering the entire uploaded file in memory.
 type postRangeReader struct {
 	r    io.Reader
-	rng  postLengthRange
+	rng  gate.PostLengthRange
 	read int64
 }
 
 func (p *postRangeReader) Read(buf []byte) (int, error) {
-	if p.rng.hasRange && p.read >= p.rng.max {
+	if p.rng.HasRange && p.read >= p.rng.Max {
 		var probe [1]byte
 		for {
 			n, err := p.r.Read(probe[:])
@@ -65,7 +48,7 @@ func (p *postRangeReader) Read(buf []byte) (int, error) {
 				return 0, errPostRangeTooLarge{got: p.read}
 			}
 			if err == io.EOF {
-				if p.read < p.rng.min {
+				if p.read < p.rng.Min {
 					return 0, errPostRangeTooSmall{got: p.read}
 				}
 				return 0, io.EOF
@@ -75,15 +58,15 @@ func (p *postRangeReader) Read(buf []byte) (int, error) {
 			}
 		}
 	}
-	if p.rng.hasRange {
-		rem := p.rng.max - p.read
+	if p.rng.HasRange {
+		rem := p.rng.Max - p.read
 		if int64(len(buf)) > rem {
 			buf = buf[:rem]
 		}
 	}
 	n, err := p.r.Read(buf)
 	p.read += int64(n)
-	if err == io.EOF && p.rng.hasRange && p.read < p.rng.min {
+	if err == io.EOF && p.rng.HasRange && p.read < p.rng.Min {
 		return n, errPostRangeTooSmall{got: p.read}
 	}
 	return n, err
@@ -125,7 +108,7 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 		if name == "file" {
 			filePart = part
 			fileName = part.FileName()
-			break // AWS S3 ignores fields after "file"; do not read body before auth/policy verification
+			break
 		}
 		fieldCount++
 		if fieldCount > maxPostFormFields {
@@ -148,62 +131,6 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 	}
 	defer filePart.Close()
 
-	// Verify SigV4 POST policy fields before reading the file stream or probing buckets.
-	if fields["x-amz-algorithm"] != awsAlgorithm {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid or missing x-amz-algorithm."}, requestID)
-		return
-	}
-	policyB64 := fields["policy"]
-	sig := strings.ToLower(strings.TrimSpace(fields["x-amz-signature"]))
-	credParts := strings.Split(fields["x-amz-credential"], "/")
-	if policyB64 == "" || sig == "" || len(credParts) != 5 || credParts[4] != "aws4_request" {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Missing or invalid policy, signature, or credential."}, requestID)
-		return
-	}
-	ak, date, region, service := credParts[0], credParts[1], credParts[2], credParts[3]
-	if service != "s3" {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid credential scope service."}, requestID)
-		return
-	}
-	dateStr := fields["x-amz-date"]
-	signingTime, err := time.Parse(iso8601Basic, dateStr)
-	// Presigned POST lifetime is governed by policy.Expiration (up to 7 days), not header +/-15m skew
-	if err != nil || date != signingTime.UTC().Format(yyyymmdd) || s.now().Sub(signingTime) > time.Duration(maxPresignExpires)*time.Second || signingTime.Sub(s.now()) > timeSkewWindow {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid or expired x-amz-date."}, requestID)
-		return
-	}
-	sk, ok := s.creds[ak]
-	if !ok {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "InvalidAccessKeyId", message: "The AWS Access Key Id you provided does not exist in our records."}, requestID)
-		return
-	}
-	expectedSig := signatureHex(sk, date, region, service, policyB64)
-	if !hmac.Equal([]byte(sig), []byte(expectedSig)) {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "SignatureDoesNotMatch", message: "POST policy signature mismatch."}, requestID)
-		return
-	}
-
-	rawPolicy, err := base64.StdEncoding.DecodeString(policyB64)
-	if err != nil {
-		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Policy is not valid base64."}, requestID)
-		return
-	}
-	var doc postPolicyDoc
-	if err := json.Unmarshal(rawPolicy, &doc); err != nil {
-		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Policy is not valid JSON."}, requestID)
-		return
-	}
-	exp, err := time.Parse(time.RFC3339, doc.Expiration)
-	if err != nil || s.now().After(exp) {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: Policy expired."}, requestID)
-		return
-	}
-
-	if submittedBucket, hasBucket := fields["bucket"]; hasBucket && submittedBucket != bucket {
-		writeError(w, r, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: Bucket mismatch."}, requestID)
-		return
-	}
-
 	key := strings.ReplaceAll(fields["key"], "${filename}", fileName)
 	key = strings.TrimPrefix(key, "/")
 	if key == "" || strings.ContainsRune(key, 0) {
@@ -217,21 +144,12 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 		}
 	}
 
-	// Enforce credential policy (read-only / allowed_prefixes)
-	if perr := s.checkCredPolicy(ak, http.MethodPut, bucket, key); perr != nil {
-		writeError(w, r, perr, requestID)
+	_, lengthRange, derr := gate.VerifyPresignedPost(s.activeGate(), s.creds, s.now(), bucket, key, fields)
+	if derr != nil {
+		writeError(w, r, toS3Err(derr), requestID)
 		return
 	}
 
-	fields["bucket"] = bucket
-	fields["key"] = key
-	lengthRange, cerr := evalPostConditions(doc.Conditions, fields)
-	if cerr != nil {
-		writeError(w, r, cerr, requestID)
-		return
-	}
-
-	// Check bucket existence only after signature & policy verification.
 	if err := s.tier.HeadBucket(r.Context(), bucket); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, r, errNotFoundBucket(bucket), requestID)
@@ -253,7 +171,7 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 	}
 
 	var stream io.Reader = filePart
-	if lengthRange.hasRange {
+	if lengthRange.HasRange {
 		stream = &postRangeReader{r: stream, rng: lengthRange}
 	}
 	stream = s.limitReader(stream)
@@ -295,107 +213,4 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-func evalPostConditions(conditions []json.RawMessage, fields map[string]string) (postLengthRange, *s3Err) {
-	var lr postLengthRange
-	matched := make(map[string]bool)
-
-	for _, raw := range conditions {
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) == 0 {
-			continue
-		}
-		switch trimmed[0] {
-		case '{':
-			var kv map[string]string
-			if err := json.Unmarshal(trimmed, &kv); err != nil {
-				return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid policy condition object."}
-			}
-			for k, want := range kv {
-				lk := strings.ToLower(k)
-				if fields[lk] != want {
-					return lr, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: Policy Condition failed: " + k}
-				}
-				matched[lk] = true
-			}
-		case '[':
-			var arr []any
-			if err := json.Unmarshal(trimmed, &arr); err != nil || len(arr) != 3 {
-				return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid policy condition array."}
-			}
-			op, ok := arr[0].(string)
-			if !ok {
-				return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid policy condition operator."}
-			}
-			switch strings.ToLower(op) {
-			case "content-length-range":
-				minF, ok1 := arr[1].(float64)
-				maxF, ok2 := arr[2].(float64)
-				if !ok1 || !ok2 || minF < 0 || maxF < minF {
-					return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid content-length-range."}
-				}
-				minB, maxB := int64(minF), int64(maxF)
-				if !lr.hasRange {
-					lr = postLengthRange{hasRange: true, min: minB, max: maxB}
-				} else {
-					if minB > lr.min {
-						lr.min = minB
-					}
-					if maxB < lr.max {
-						lr.max = maxB
-					}
-					if lr.min > lr.max {
-						return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Conflicting content-length-range conditions."}
-					}
-				}
-			case "starts-with":
-				fieldName, ok1 := arr[1].(string)
-				prefix, ok2 := arr[2].(string)
-				if !ok1 || !ok2 {
-					return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid starts-with condition."}
-				}
-				lk := strings.ToLower(strings.TrimPrefix(fieldName, "$"))
-				actual := fields[lk]
-				if !strings.HasPrefix(actual, prefix) {
-					return lr, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: starts-with failed on " + fieldName}
-				}
-				matched[lk] = true
-			case "eq":
-				fieldName, ok1 := arr[1].(string)
-				want, ok2 := arr[2].(string)
-				if !ok1 || !ok2 {
-					return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid eq condition."}
-				}
-				lk := strings.ToLower(strings.TrimPrefix(fieldName, "$"))
-				actual := fields[lk]
-				if actual != want {
-					return lr, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: eq failed on " + fieldName}
-				}
-				matched[lk] = true
-			default:
-				return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Unsupported policy condition operator: " + op}
-			}
-		default:
-			return lr, &s3Err{status: http.StatusBadRequest, code: "InvalidPolicyDocument", message: "Invalid policy condition."}
-		}
-	}
-
-	// Enforce that bucket was explicitly constrained by the policy.
-	if !matched["bucket"] {
-		return lr, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: Policy Condition failed: bucket"}
-	}
-
-	// Every submitted form field (except file, policy, x-amz-signature, x-ignore-*)
-	// must be covered by at least one policy condition.
-	for k := range fields {
-		if k == "file" || k == "policy" || k == "x-amz-signature" || strings.HasPrefix(k, "x-ignore-") {
-			continue
-		}
-		if !matched[k] {
-			return lr, &s3Err{status: http.StatusForbidden, code: "AccessDenied", message: "Invalid according to Policy: Extra input fields: " + k}
-		}
-	}
-
-	return lr, nil
 }

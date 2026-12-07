@@ -40,6 +40,18 @@ jobs:
       - name: Module integrity
         run: go mod verify
 
+      - name: Forbid any changelog.md file (case-insensitive)
+        run: |
+          found=$(find . -path './.git' -prune -o -path './node_modules' -prune -o -iname 'changelog.md' -print)
+          if [ -n "$found" ]; then
+            echo "::error::Forbidden changelog.md file(s) found (move into changelog/<version>.md):"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Gate/feature boundary check
+        run: sh scripts/check-gate-boundary.sh
+
       - name: Vet
         run: go vet ./...
 

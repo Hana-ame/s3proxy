@@ -1,5 +1,11 @@
 # s3proxy 安全与一致性整改 Changelog
 
+## v1.0.5 (2026-12-07)
+
+- 新增独立权限门禁包 `internal/gate/`（`gate.go`、`sigv4.go`、`presigned_post.go`、`README.md`），彻底移除 `internal/api/api.go` 中的 `s.noAuth` 字段与散落分支，`S3_NO_AUTH=true` 单点切换 `NewNoopAuthorizer()`；
+- `internal/api/webhook.go` 补齐 RFC 8215 `64:ff9b:1::/48` 内嵌 IPv4 元数据地址防护；
+- 新增 `scripts/check-gate-boundary.sh` 并接入 `.github/workflows/ci.yml`（详见 `changelog/v1.0.5-gate-package-separation-and-nat64-metadata-guard.md`）。
+
 ## v1.0.2-admin-uds-dir-0700 (2026-12-03)
 
 - `internal/tier/admin_uds.go`：`StartAdminUDS` 在 `net.Listen("unix", sockPath)` 之前显式对 `sockDir` 执行 `os.Chmod(sockDir, 0o700)`，消除已存在目录的 UDS 创建权限竞争窗口（详见 `changelog/v1.0.2-admin-uds-dir-0700.md`）。

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"s3proxy/internal/gate"
 	"s3proxy/internal/tier"
 )
 
@@ -38,7 +39,7 @@ type Server struct {
 	// failure mode, so the limit is enforced per object AND per part AND
 	// on multipart complete (assembled total).
 	maxObjectBytes     int64
-	noAuth             bool
+	gate               gate.Authorizer
 	access             AccessConfig
 	webhooks           []WebhookConfig
 	webhookDisp        *webhookDispatcher
@@ -52,7 +53,7 @@ func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDi
 	if err != nil {
 		return nil, err
 	}
-	return &Server{
+	srv := &Server{
 		tier:           t,
 		creds:          creds,
 		region:         region,
@@ -61,12 +62,25 @@ func New(t *tier.TieredStore, creds map[string]string, region, baseHost, stateDi
 		now:            time.Now,
 		maxObjectBytes: maxObjectBytes,
 		webhookDisp:    newWebhookDispatcher(),
-	}, nil
+	}
+	srv.gate = gate.NewPolicyAuthorizer(&srv.access)
+	return srv, nil
 }
 
 // SetNoAuth enables or disables explicit no-auth mode (CI/self-test only).
 func (s *Server) SetNoAuth(enabled bool) {
-	s.noAuth = enabled
+	if enabled {
+		s.gate = gate.NewNoopAuthorizer()
+	} else {
+		s.gate = gate.NewPolicyAuthorizer(&s.access)
+	}
+}
+
+func (s *Server) activeGate() gate.Authorizer {
+	if s.gate != nil {
+		return s.gate
+	}
+	return gate.NewPolicyAuthorizer(&s.access)
 }
 
 // Close shuts down background API workers (such as webhook delivery).
@@ -146,7 +160,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
-			if s.noAuth {
+			if !s.activeGate().Enabled() {
 				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":true}`))
 			} else {
 				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":false}`))
@@ -173,9 +187,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 		return
 	}
 
+	g := s.activeGate()
+
 	// Anonymous public-read buckets/prefixes allow GET/HEAD without SigV4,
-	// excluding ListMultipartUploads (?uploads).
-	if !s.noAuth && s.isPublicReadAllowed(r.Method, bucket, key) &&
+	// excluding ListMultipartUploads (?uploads) and ListParts (?uploadId).
+	if g.Enabled() && g.AllowPublicRead(r.Method, bucket, key) &&
 		!(key == "" && r.URL.Query().Has("uploads")) &&
 		!r.URL.Query().Has("uploadId") &&
 		r.Header.Get("Authorization") == "" &&
@@ -198,7 +214,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 	}
 
 	var ak string
-	if !s.noAuth {
+	if g.Enabled() {
 		// Authentication is required for everything else.
 		var ok bool
 		ak, ok = verifySigV4(r, s.creds, s.now())

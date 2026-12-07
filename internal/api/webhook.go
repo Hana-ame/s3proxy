@@ -118,6 +118,12 @@ func isMetadataIP(ip net.IP) bool {
 	if ip.Equal(net.ParseIP("fd00:ec2::254")) || ip.Equal(net.ParseIP("100.100.100.200")) {
 		return true
 	}
+	if nat64LocalNet.Contains(ip) {
+		ip16 := ip.To16()
+		if ip16 != nil && isMetadataIP(net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])) {
+			return true
+		}
+	}
 	if emb := extractEmbeddedIPv4(ip); emb != nil {
 		return isMetadataIP(emb)
 	}
