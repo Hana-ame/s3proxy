@@ -177,6 +177,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 	// excluding ListMultipartUploads (?uploads).
 	if !s.noAuth && s.isPublicReadAllowed(r.Method, bucket, key) &&
 		!(key == "" && r.URL.Query().Has("uploads")) &&
+		!r.URL.Query().Has("uploadId") &&
 		r.Header.Get("Authorization") == "" &&
 		r.URL.Query().Get("X-Amz-Algorithm") == "" {
 		q := r.URL.Query()

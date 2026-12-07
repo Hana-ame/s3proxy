@@ -59,9 +59,31 @@ func mustParseCIDR(s string) *net.IPNet {
 }
 
 var (
-	cgnatNet     = mustParseCIDR("100.64.0.0/10") // CGNAT / Alibaba Cloud IMDS (100.100.100.200)
-	benchmarkNet = mustParseCIDR("198.18.0.0/15") // RFC 2544 benchmarking
+	thisNet       = mustParseCIDR("0.0.0.0/8")      // RFC 1122 "this network" (routes to loopback on Linux)
+	cgnatNet      = mustParseCIDR("100.64.0.0/10")  // CGNAT / Alibaba Cloud IMDS (100.100.100.200)
+	benchmarkNet  = mustParseCIDR("198.18.0.0/15")  // RFC 2544 benchmarking
+	nat64WellKnow = mustParseCIDR("64:ff9b::/96")   // RFC 6052 NAT64 well-known prefix
+	nat64LocalNet = mustParseCIDR("64:ff9b:1::/48") // RFC 8215 NAT64 local-use prefix
+	sixToFourNet  = mustParseCIDR("2002::/16")      // RFC 3056 6to4
+	v4CompatNet   = mustParseCIDR("::/96")          // IPv4-compatible IPv6
 )
+
+func extractEmbeddedIPv4(ip net.IP) net.IP {
+	if ip == nil || ip.To4() != nil {
+		return nil
+	}
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return nil
+	}
+	if nat64WellKnow.Contains(ip16) || v4CompatNet.Contains(ip16) {
+		return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
+	}
+	if sixToFourNet.Contains(ip16) {
+		return net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5])
+	}
+	return nil
+}
 
 func isPrivateOrLoopbackIP(ip net.IP) bool {
 	if ip == nil {
@@ -71,9 +93,16 @@ func isPrivateOrLoopbackIP(ip net.IP) bool {
 		return true
 	}
 	if ip4 := ip.To4(); ip4 != nil {
-		if cgnatNet.Contains(ip4) || benchmarkNet.Contains(ip4) {
+		if thisNet.Contains(ip4) || cgnatNet.Contains(ip4) || benchmarkNet.Contains(ip4) {
 			return true
 		}
+		return false
+	}
+	if nat64LocalNet.Contains(ip) {
+		return true
+	}
+	if emb := extractEmbeddedIPv4(ip); emb != nil {
+		return isPrivateOrLoopbackIP(emb)
 	}
 	return false
 }
@@ -88,6 +117,9 @@ func isMetadataIP(ip net.IP) bool {
 	// AWS IPv6 IMDS (fd00:ec2::254) & Alibaba Cloud IMDS (100.100.100.200)
 	if ip.Equal(net.ParseIP("fd00:ec2::254")) || ip.Equal(net.ParseIP("100.100.100.200")) {
 		return true
+	}
+	if emb := extractEmbeddedIPv4(ip); emb != nil {
+		return isMetadataIP(emb)
 	}
 	return false
 }

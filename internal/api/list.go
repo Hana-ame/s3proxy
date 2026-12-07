@@ -324,7 +324,7 @@ func (s *Server) handleDeleteObjects(w http.ResponseWriter, r *http.Request, req
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed."}, requestID)
 		return
 	}
-	if len(req.Objects) == 0 {
+	if len(req.Objects) == 0 || len(req.Objects) > 1000 {
 		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "MalformedXML", message: "The XML you provided was not well-formed."}, requestID)
 		return
 	}

@@ -206,9 +206,15 @@ func (s *Server) handlePresignedPost(w http.ResponseWriter, r *http.Request, req
 
 	key := strings.ReplaceAll(fields["key"], "${filename}", fileName)
 	key = strings.TrimPrefix(key, "/")
-	if key == "" {
-		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "POST requires a non-empty key field."}, requestID)
+	if key == "" || strings.ContainsRune(key, 0) {
+		writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "POST requires a valid non-empty key field."}, requestID)
 		return
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(key, "\\", "/"), "/") {
+		if seg == ".." {
+			writeError(w, r, &s3Err{status: http.StatusBadRequest, code: "InvalidArgument", message: "POST key must not contain parent directory segments."}, requestID)
+			return
+		}
 	}
 
 	// Enforce credential policy (read-only / allowed_prefixes)
