@@ -45,15 +45,15 @@ type noopAuthorizer struct{}
 // NewNoopAuthorizer returns a passthrough gate for S3_NO_AUTH=true.
 func NewNoopAuthorizer() Authorizer { return noopAuthorizer{} }
 
-func (noopAuthorizer) Enabled() bool                                       { return false }
-func (noopAuthorizer) AllowPublicRead(string, string, string) bool         { return false }
-func (noopAuthorizer) AllowResponseOverrides(string) bool                  { return true }
-func (noopAuthorizer) CheckBulkDelete(string, string) *DenyError           { return nil }
+func (noopAuthorizer) Enabled() bool                                         { return false }
+func (noopAuthorizer) AllowPublicRead(string, string, string) bool           { return false }
+func (noopAuthorizer) AllowResponseOverrides(string) bool                    { return true }
+func (noopAuthorizer) CheckBulkDelete(string, string) *DenyError             { return nil }
 func (noopAuthorizer) CheckAccess(string, string, string, string) *DenyError { return nil }
-func (noopAuthorizer) HasPrefixRestriction(string) ([]string, bool)        { return nil, false }
-func (noopAuthorizer) IsBucketAllowed(string, string) bool                 { return true }
-func (noopAuthorizer) IsObjectKeyAllowed(string, string, string) bool      { return true }
-func (noopAuthorizer) IsCommonPrefixAllowed(string, string, string) bool   { return true }
+func (noopAuthorizer) HasPrefixRestriction(string) ([]string, bool)          { return nil, false }
+func (noopAuthorizer) IsBucketAllowed(string, string) bool                   { return true }
+func (noopAuthorizer) IsObjectKeyAllowed(string, string, string) bool        { return true }
+func (noopAuthorizer) IsCommonPrefixAllowed(string, string, string) bool     { return true }
 
 type policyAuthorizer struct {
 	access *AccessConfig
