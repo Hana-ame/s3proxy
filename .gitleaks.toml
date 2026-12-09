@@ -1,0 +1,35 @@
+# gitleaks 配置：在默认规则之上，只放行「按设计就是假凭据」的几类位置。
+#
+# 背景：本仓的 Secret scan 平时只扫 `before..HEAD` 增量，全历史一次都没扫过。
+# 任何一次 force-push / 重建历史 / fork PR 都会让 `github.event.before` 失效，
+# 工作流就退回全历史扫描，于是这些**一直躺在仓库里**的测试夹具被翻出来判红。
+# 放行范围收得很窄，生产代码路径（src/、server/、internal/、config/、
+# docker-compose*.yml、Dockerfile）依然全量扫描。
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "测试夹具、模板空值与协议层占位：非真实凭据"
+
+# OR 语义：命中任一 path 或任一 regex 即放行
+paths = [
+  # 单元测试里显式构造的假密钥（validateStartupSecrets / fn 鉴权的输入样例）。
+  # 只放行 *.test.* / *.spec.*，tests/fixtures/ 下的文件仍会被扫。
+  '''(^|/)tests?/.*\.(test|spec)\.(ts|tsx|js|mjs|cjs)$''',
+  # 模板文件，值要么为空要么是 change-me-*；ci-env-contract.mjs 第 [8] 项
+  # 另有一道「不得出现像真密钥的值」的独立校验兜底。
+  '''(^|/)\.env\.example$''',
+]
+
+regexTarget = "match"
+regexes = [
+  # change-me-* 占位口令（.env.example / 脚本 / CI 统一用这个前缀）
+  '''change-me-[A-Za-z0-9._-]+''',
+  # CI 里写死的一次性测试密钥
+  '''ci-s3-secret-[0-9a-f]{6,}''',
+  # 本地 curl 自测用的假 Bearer token
+  '''dummy-admin-token''',
+  # WebSocket 握手用的 Sec-WebSocket-Key 是一次性 nonce（RFC 6455 示例值），不是凭据
+  '''Sec-WebSocket-Key:''',
+]
