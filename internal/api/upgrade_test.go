@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"s3proxy/internal/store"
 	"s3proxy/internal/tier"
 )
 
@@ -559,11 +560,33 @@ func TestUpgradeWebhookBlocksPrivateIPsByDefault(t *testing.T) {
 }
 
 func TestHealthzDoesNotShadowVhostObject(t *testing.T) {
-	srv := New(store.NewMemory(), map[string]string{testAccessKey: testSecretKey}, "s3.example.test", testRegion)
+	hot := store.NewMem("hot")
+	cold := store.NewMem("cold")
+	tr, err := tier.New([]store.Store{hot, cold}, tier.Config{Hot: "hot", Cold: []string{"cold"}}, t.TempDir()+"/tier.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+	srv, err := New(tr, testCreds(), "us-east-1", "s3.example.test", t.TempDir(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ts := httptest.NewServer(srv)
 	defer ts.Close()
 
-	// Virtual-host bucket request for key "healthz" must NOT be hijacked by the unauthenticated /healthz probe.
+	// 控制面这半边：Host 不属于 vhost 域时，/healthz 必须仍是 200 的健康探测。
+	// 少了这条，下面那条 403 断言就算全挂也测不出「路由被整体挪走」这种回归。
+	probe, err := http.Get(ts.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Body.Close()
+	if probe.StatusCode != http.StatusOK {
+		t.Fatalf("bare GET /healthz = %d, want 200 (unauthenticated probe)", probe.StatusCode)
+	}
+
+	// 数据面这半边：vhost 下名为 "healthz" 的 key 必须走对象路由。
+	// 未签名 → 403，而不是被无鉴权的 /healthz 探测劫持成 200。
 	req, err := http.NewRequest("GET", ts.URL+"/healthz", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -575,6 +598,8 @@ func TestHealthzDoesNotShadowVhostObject(t *testing.T) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
-		t.Fatalf("vhost GET /healthz without auth = %d, want 403 (must route to S3 object, not proxy /healthz)", resp.StatusCode)
+		body, _ := io.ReadAll(resp.Body)
+		t.Fatalf("vhost GET /healthz without auth = %d, want 403 (must route to S3 object, not proxy /healthz); body=%s",
+			resp.StatusCode, body)
 	}
 }
