@@ -157,16 +157,18 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, requestID string)
 	// URLs send OPTIONS without credentials.
 	// Unauthenticated health probe for Docker / load balancers (no secrets or data exposed).
 	if r.URL.Path == "/healthz" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusOK)
-		if r.Method == http.MethodGet {
-			if !s.activeGate().Enabled() {
-				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":true}`))
-			} else {
-				_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":false}`))
+		if bh, hErr := vhostBucket(r.Host, s.baseHost); hErr == nil && bh == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodGet {
+				if !s.activeGate().Enabled() {
+					_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":true}`))
+				} else {
+					_, _ = w.Write([]byte(`{"ok":true,"service":"s3-proxy","no_auth":false}`))
+				}
 			}
+			return
 		}
-		return
 	}
 
 	if r.Method == http.MethodOptions {

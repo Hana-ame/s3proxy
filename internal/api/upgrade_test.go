@@ -557,3 +557,24 @@ func TestUpgradeWebhookBlocksPrivateIPsByDefault(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 }
+
+func TestHealthzDoesNotShadowVhostObject(t *testing.T) {
+	srv := New(store.NewMemory(), map[string]string{testAccessKey: testSecretKey}, "s3.example.test", testRegion)
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	// Virtual-host bucket request for key "healthz" must NOT be hijacked by the unauthenticated /healthz probe.
+	req, err := http.NewRequest("GET", ts.URL+"/healthz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "mybucket.s3.example.test"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("vhost GET /healthz without auth = %d, want 403 (must route to S3 object, not proxy /healthz)", resp.StatusCode)
+	}
+}
