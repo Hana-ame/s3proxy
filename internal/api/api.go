@@ -105,9 +105,27 @@ func newRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func resolveRequestID(r *http.Request) string {
+	if raw := strings.TrimSpace(r.Header.Get("X-Atlas-Request-Id")); len(raw) >= 4 && len(raw) <= 64 {
+		valid := true
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return raw
+		}
+	}
+	return newRequestID()
+}
+
 // ServeHTTP is the S3 API entry point.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	requestID := newRequestID()
+	requestID := resolveRequestID(r)
+	w.Header().Set("X-Atlas-Request-Id", requestID)
 	// Access log: exactly one line per request carrying method, target,
 	// status, bytes, latency and the request id echoed in the response
 	// headers (x-amz-request-id). Before this existed the API layer was
@@ -120,6 +138,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Method, r.URL.RequestURI(), sw.status, sw.written,
 		s.now().Sub(start).Round(100*time.Microsecond),
 		hostOnly(r.RemoteAddr), requestID)
+	if sw.status == http.StatusUnauthorized || sw.status == http.StatusForbidden || sw.status == http.StatusTooManyRequests {
+		log.Printf(`[gate-audit] {"service":"s3proxy","event":"gate_deny","requestId":%q,"method":%q,"path":%q,"status":%d,"noAuth":%t}`,
+			requestID, r.Method, r.URL.Path, sw.status, !s.activeGate().Enabled())
+	}
 }
 
 // statusWriter records the status code and byte count a handler produced so
