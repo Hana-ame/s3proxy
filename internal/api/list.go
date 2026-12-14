@@ -85,12 +85,9 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, reque
 		// Filter results against ak's AllowedPrefixes while preserving pagination.
 		scan := params
 		if scan.MaxKeys == 0 {
-			pg, err := s.tier.ListObjects(r.Context(), scan)
-			if err != nil {
-				writeError(w, r, fmtErr("%v", err), requestID)
-				return
-			}
-			res = pg
+			// Enforce AllowedPrefixes on max-keys=0: never expose unfiltered
+			// IsTruncated / NextContinuationToken / NextMarker from unauthorized keys.
+			res = tier.ListResult{}
 		} else {
 			scan.MaxKeys = 1000
 			for {

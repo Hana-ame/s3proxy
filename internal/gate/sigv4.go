@@ -130,6 +130,31 @@ func ClaimedAK(r *http.Request) string {
 	return ""
 }
 
+// RequestSignedHeader reports whether target (case-insensitive) appears in the
+// request's SigV4 SignedHeaders list (either Authorization header or query string).
+func RequestSignedHeader(r *http.Request, target string) bool {
+	want := strings.ToLower(strings.TrimSpace(target))
+	if want == "" {
+		return false
+	}
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		parts := strings.SplitN(auth, " ", 2)
+		if len(parts) == 2 && parts[0] == AWSAlgorithm {
+			for _, kv := range strings.Split(parts[1], ",") {
+				kv = strings.TrimSpace(kv)
+				if strings.HasPrefix(kv, "SignedHeaders=") {
+					return hasSignedHeader(strings.TrimPrefix(kv, "SignedHeaders="), want)
+				}
+			}
+		}
+		return false
+	}
+	if sh := r.URL.Query().Get("X-Amz-SignedHeaders"); sh != "" {
+		return hasSignedHeader(sh, want)
+	}
+	return false
+}
+
 func hasSignedHeader(signedHeaders, target string) bool {
 	for _, h := range strings.Split(signedHeaders, ";") {
 		if strings.ToLower(strings.TrimSpace(h)) == target {

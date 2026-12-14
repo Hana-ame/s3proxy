@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"s3proxy/internal/gate"
 	"s3proxy/internal/store"
 	"s3proxy/internal/tier"
 )
@@ -63,6 +64,14 @@ func (s *Server) serveObject(w http.ResponseWriter, r *http.Request, requestID, 
 		case q.Has("partNumber") && q.Has("uploadId"):
 			s.handleUploadPart(w, r, requestID, ak, bucket, key, q)
 		case r.Header.Get("x-amz-copy-source") != "":
+			if (r.Header.Get("Authorization") != "" || r.URL.Query().Get("X-Amz-Signature") != "") && !gate.RequestSignedHeader(r, "x-amz-copy-source") {
+				writeError(w, r, &s3Err{
+					status:  http.StatusForbidden,
+					code:    "AccessDenied",
+					message: "x-amz-copy-source header must be included in SigV4 SignedHeaders.",
+				}, requestID)
+				return
+			}
 			s.handleCopyObject(w, r, requestID, ak, bucket, key)
 		case hasUnimplementedSubresource(q):
 			// PUT /key?acl etc. must not reach the plain PUT path, which

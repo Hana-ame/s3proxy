@@ -301,16 +301,19 @@ func New(pools []store.Store, cfg Config, statePath string) (*TieredStore, error
 	}
 	if !needsRebuild {
 		if err := t.loadIndex(); err != nil {
-			log.Printf("tier: index rebuild (load failed: %v)", err)
+			if !isSQLiteCorruptErr(err) {
+				db.Close()
+				return nil, fmt.Errorf("tier: load index failed (refusing destructive rebuild on non-corrupt error): %w", err)
+			}
+			log.Printf("tier: index rebuild (corrupt db detected: %v)", err)
 			db.Close()
-			// Remove the corrupt database AND its WAL sidecars: a
-			// stale -wal file left behind can mislead a fresh
-			// database opened at the same path (checksummed against
-			// the deleted file). Discovery background: code review —
-			// the old code removed only tier.db.
+			// Quarantine the corrupt database AND its WAL sidecars via rename
+			// instead of deleting them, preserving forensic recovery data while
+			// preventing a stale -wal file from misleading the fresh database.
+			backupSuffix := fmt.Sprintf(".corrupt.%d", time.Now().UTC().UnixNano())
 			for _, p := range []string{statePath, statePath + "-wal", statePath + "-shm"} {
-				if rmErr := os.Remove(p); rmErr != nil && !os.IsNotExist(rmErr) {
-					return nil, fmt.Errorf("tier: removing corrupt db %s: %w", p, rmErr)
+				if mvErr := os.Rename(p, p+backupSuffix); mvErr != nil && !os.IsNotExist(mvErr) {
+					return nil, fmt.Errorf("tier: quarantining corrupt db %s: %w", p, mvErr)
 				}
 			}
 			t.db, err = openDB(statePath)
@@ -576,6 +579,7 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 	t.mu.Lock()
 	needResUpsert := !exists || oldID != id
 	var newRefs int
+	var resToWrite *resRow
 	if exists && oldID != id {
 		// A refs=-1 row (refcount unknowable after an index rebuild)
 		// becomes 1: THIS key now provably references the content.
@@ -586,31 +590,24 @@ func (t *TieredStore) PutObject(ctx context.Context, bucket, key string, r io.Re
 		newRefs++
 		candRes := *existing
 		candRes.Refs = newRefs
-		if err := t.upsertResLocked(id, &candRes); err != nil {
-			t.mu.Unlock()
-			unlockRes()
-			return Entry{}, err
-		}
+		resToWrite = &candRes
 	} else if !exists {
-		if err := t.upsertResLocked(id, existing); err != nil {
-			t.mu.Unlock()
-			unlockRes()
-			return Entry{}, err
-		}
-	}
-	if err := t.upsertObjLocked(fk, o); err != nil {
-		t.mu.Unlock()
-		unlockRes()
-		return Entry{}, err
+		resToWrite = existing
 	}
 	_, bucketExists := t.buckets[bucket]
 	firstSeen := !bucketExists
-	if firstSeen {
-		if err := t.upBucketLocked(bucket, now); err != nil {
-			t.mu.Unlock()
-			unlockRes()
-			return Entry{}, err
+	if err := t.commitObjectTxLocked(id, resToWrite, fk, o, bucket, now, firstSeen); err != nil {
+		t.mu.Unlock()
+		unlockRes()
+		if !exists {
+			// 对象已写进热池但索引事务失败：删掉这具孤儿内容，避免下次 Put
+			// 命中哈希却发现索引里没有它。hot() 是方法而非字段（历史上误写过
+			// t.hot.Delete，Go 里那是「对方法值取字段」，编译不过）。
+			if hot := t.hot(); hot != nil {
+				_ = hot.Delete(ctx, id)
+			}
 		}
+		return Entry{}, err
 	}
 	// All SQLite writes succeeded; commit in-memory state.
 	if exists && oldID != id {
@@ -723,6 +720,7 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 	// lock — refcount inflation on self-copy plus an ABBA deadlock window
 	// when two copies swap content.
 	var newRefs int
+	var resToWrite *resRow
 	if oldID != id {
 		// Same refs<0 promotion rule as PutObject: after an index rebuild
 		// the refcount is unknowable (-1); this copy proves one reference.
@@ -733,11 +731,7 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 		newRefs++
 		candRes := *cur
 		candRes.Refs = newRefs
-		if err := t.upsertResLocked(id, &candRes); err != nil {
-			t.mu.Unlock()
-			unlockRes()
-			return Entry{}, err
-		}
+		resToWrite = &candRes
 	}
 	e := Entry{
 		ID:           id,
@@ -766,19 +760,12 @@ func (t *TieredStore) CopyObject(ctx context.Context, dstBucket, dstKey, srcBuck
 		e.ContentType = "application/octet-stream"
 		o.ContentType = "application/octet-stream"
 	}
-	if err := t.upsertObjLocked(fk, o); err != nil {
+	_, dstBucketExists := t.buckets[dstBucket]
+	firstSeen := !dstBucketExists
+	if err := t.commitObjectTxLocked(id, resToWrite, fk, o, dstBucket, now, firstSeen); err != nil {
 		t.mu.Unlock()
 		unlockRes()
 		return Entry{}, err
-	}
-	_, dstBucketExists := t.buckets[dstBucket]
-	firstSeen := !dstBucketExists
-	if firstSeen {
-		if err := t.upBucketLocked(dstBucket, now); err != nil {
-			t.mu.Unlock()
-			unlockRes()
-			return Entry{}, err
-		}
 	}
 	// All SQLite writes succeeded; commit in-memory state.
 	if oldID != id {
@@ -1013,4 +1000,19 @@ func (t *TieredStore) Close() error {
 		}
 	})
 	return nil
+}
+
+// isSQLiteCorruptErr reports whether err indicates on-disk SQLite corruption
+// (SQLITE_CORRUPT / SQLITE_NOTADB) rather than a transient operational error
+// like SQLITE_BUSY or permission failure.
+func isSQLiteCorruptErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "malformed") ||
+		strings.Contains(msg, "not a database") ||
+		strings.Contains(msg, "corrupt") ||
+		strings.Contains(msg, "sqlite_corrupt") ||
+		strings.Contains(msg, "sqlite_notadb")
 }

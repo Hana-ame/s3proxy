@@ -186,6 +186,53 @@ func (t *TieredStore) delBucketLocked(bucket string) error {
 	return err
 }
 
+// commitObjectTxLocked executes resource, object, and optional bucket upserts
+// atomically inside a single SQLite transaction. Callers hold t.mu.
+func (t *TieredStore) commitObjectTxLocked(
+	resID string,
+	res *resRow,
+	fk string,
+	o *objRow,
+	bucket string,
+	bucketCreated time.Time,
+	createBucket bool,
+) error {
+	tx, err := t.db.Begin()
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if res != nil {
+		if _, err := tx.Stmt(t.upRes).Exec(resID, res.Pool, res.Refs, res.Size, res.ETag, tsString(res.LastModified), tsString(res.LastAccess)); err != nil {
+			return err
+		}
+	}
+	meta := ""
+	if len(o.Metadata) > 0 {
+		if b, err := json.Marshal(o.Metadata); err == nil {
+			meta = string(b)
+		}
+	}
+	if _, err := tx.Stmt(t.upObj).Exec(fk, o.ID, o.ContentType, o.StorageClass, meta, tsString(o.LastModified), tsString(o.LastAccess)); err != nil {
+		return err
+	}
+	if createBucket {
+		if _, err := tx.Stmt(t.upBucket).Exec(bucket, tsString(bucketCreated)); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
 // Rebuild reconstructs the CONTENT layer from the pools; the name layer is
 // unrecoverable from content addressing (documented in the package
 // comment), so it logs a warning and starts empty. Resources come back with

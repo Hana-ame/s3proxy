@@ -40,8 +40,15 @@ import (
 // the SigV4 payload hash says so explicitly, or the Content-Encoding lists
 // the aws-chunked token (some SDKs use one, some the other).
 func awsChunkedRequest(r *http.Request) bool {
-	if strings.HasPrefix(r.Header.Get("X-Amz-Content-Sha256"), "STREAMING-") {
+	shaHdr := strings.TrimSpace(r.Header.Get("X-Amz-Content-Sha256"))
+	if strings.HasPrefix(shaHdr, "STREAMING-") {
 		return true
+	}
+	// If a concrete SHA-256 payload digest was provided (not STREAMING-*, not
+	// UNSIGNED-PAYLOAD, not empty), never bypass WrapPayloadSHA256 via an
+	// unsigned Content-Encoding: aws-chunked header.
+	if shaHdr != "" && shaHdr != "UNSIGNED-PAYLOAD" {
+		return false
 	}
 	for _, v := range r.Header.Values("Content-Encoding") {
 		for _, tok := range strings.Split(v, ",") {
