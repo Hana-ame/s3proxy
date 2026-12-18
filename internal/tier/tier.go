@@ -291,48 +291,34 @@ func New(pools []store.Store, cfg Config, statePath string) (*TieredStore, error
 			return nil, fmt.Errorf("tier: cold pool %q not found", name)
 		}
 	}
-	if _, err := db.Exec(schemaSQL); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("tier: init schema: %w", err)
-	}
-	if err := t.prepareStatements(); err != nil {
-		db.Close()
-		return nil, err
+	if _, err := t.db.Exec(schemaSQL); err != nil {
+		if !needsRebuild && isSQLiteCorruptErr(err) {
+			if recErr := t.quarantineAndReopenCorruptDB(statePath, err); recErr != nil {
+				return nil, recErr
+			}
+			needsRebuild = true
+		} else {
+			t.db.Close()
+			return nil, fmt.Errorf("tier: init schema: %w", err)
+		}
 	}
 	if !needsRebuild {
 		if err := t.loadIndex(); err != nil {
 			if !isSQLiteCorruptErr(err) {
-				db.Close()
+				t.db.Close()
 				return nil, fmt.Errorf("tier: load index failed (refusing destructive rebuild on non-corrupt error): %w", err)
 			}
-			log.Printf("tier: index rebuild (corrupt db detected: %v)", err)
-			db.Close()
-			// Quarantine the corrupt database AND its WAL sidecars via rename
-			// instead of deleting them, preserving forensic recovery data while
-			// preventing a stale -wal file from misleading the fresh database.
-			backupSuffix := fmt.Sprintf(".corrupt.%d", time.Now().UTC().UnixNano())
-			for _, p := range []string{statePath, statePath + "-wal", statePath + "-shm"} {
-				if mvErr := os.Rename(p, p+backupSuffix); mvErr != nil && !os.IsNotExist(mvErr) {
-					return nil, fmt.Errorf("tier: quarantining corrupt db %s: %w", p, mvErr)
-				}
-			}
-			t.db, err = openDB(statePath)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := t.db.Exec(schemaSQL); err != nil {
-				t.db.Close()
-				return nil, fmt.Errorf("tier: recreate schema: %w", err)
-			}
-			// The statement handles were prepared against the closed
-			// connection; without re-preparing, every upsert fails after
-			// recovery (see prepareStatements).
-			if err := t.prepareStatements(); err != nil {
-				t.db.Close()
-				return nil, err
+			if recErr := t.quarantineAndReopenCorruptDB(statePath, err); recErr != nil {
+				return nil, recErr
 			}
 			needsRebuild = true
 		}
+	}
+	// Prepare statements after any corrupt-DB reopen so handles are always
+	// bound to the live connection (see prepareStatements).
+	if err := t.prepareStatements(); err != nil {
+		t.db.Close()
+		return nil, err
 	}
 	if needsRebuild {
 		log.Printf("tier: index rebuild (fresh or lost state)")
@@ -999,6 +985,32 @@ func (t *TieredStore) Close() error {
 			p.Close()
 		}
 	})
+	return nil
+}
+
+func (t *TieredStore) quarantineAndReopenCorruptDB(statePath string, cause error) error {
+	log.Printf("tier: index rebuild (corrupt db detected: %v)", cause)
+	if t.db != nil {
+		t.db.Close()
+	}
+	// Quarantine the corrupt database AND its WAL sidecars via rename
+	// instead of deleting them, preserving forensic recovery data while
+	// preventing a stale -wal file from misleading the fresh database.
+	backupSuffix := fmt.Sprintf(".corrupt.%d", time.Now().UTC().UnixNano())
+	for _, p := range []string{statePath, statePath + "-wal", statePath + "-shm"} {
+		if mvErr := os.Rename(p, p+backupSuffix); mvErr != nil && !os.IsNotExist(mvErr) {
+			return fmt.Errorf("tier: quarantining corrupt db %s: %w", p, mvErr)
+		}
+	}
+	reopened, err := openDB(statePath)
+	if err != nil {
+		return err
+	}
+	t.db = reopened
+	if _, err := t.db.Exec(schemaSQL); err != nil {
+		t.db.Close()
+		return fmt.Errorf("tier: recreate schema: %w", err)
+	}
 	return nil
 }
 

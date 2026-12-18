@@ -85,8 +85,17 @@ func (s *Server) handleListObjects(w http.ResponseWriter, r *http.Request, reque
 		// Filter results against ak's AllowedPrefixes while preserving pagination.
 		scan := params
 		if scan.MaxKeys == 0 {
-			// Enforce AllowedPrefixes on max-keys=0: never expose unfiltered
-			// IsTruncated / NextContinuationToken / NextMarker from unauthorized keys.
+			// Enforce AllowedPrefixes on max-keys=0: reject explicitly requested
+			// disallowed prefixes, and never expose unfiltered IsTruncated /
+			// NextContinuationToken / NextMarker from unauthorized keys.
+			if params.Prefix != "" && !s.isCommonPrefixAllowed(ak, bucket, params.Prefix) {
+				writeError(w, r, &s3Err{
+					status:  http.StatusForbidden,
+					code:    "AccessDenied",
+					message: "Access Denied: target path is outside allowed_prefixes for this credential.",
+				}, requestID)
+				return
+			}
 			res = tier.ListResult{}
 		} else {
 			scan.MaxKeys = 1000
